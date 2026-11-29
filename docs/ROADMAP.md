@@ -60,6 +60,7 @@ Estado com o Zorbié:
   de instâncias do Clickteam (barras da loja). Detalhes e o mapa de todos os mecanismos
   (fases, chefes, baús, loja, missões) em [ZORBIE_ANALISE.md](ZORBIE_ANALISE.md); armas,
   inimigos, chefes, bônus e o segmento final em [ZORBIE_DECOMPOSICAO.md](ZORBIE_DECOMPOSICAO.md).
+  O histórico de tudo o que foi feito com o Zorbié está em [ZORBIE_HISTORICO.md](ZORBIE_HISTORICO.md).
 
 As opções analisadas antes da escolha ficam registradas abaixo.
 
