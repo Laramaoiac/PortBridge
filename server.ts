@@ -288,7 +288,11 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    // In a `bun build --compile` executable __dirname is the virtual bundle root, so the built
+    // front end is served from the dist/ folder that ships beside the executable.
+    const isCompiled = /[\\/](~BUN|\$bunfs)[\\/]/.test(__dirname);
+    const appDir = isCompiled ? path.dirname(process.execPath) : __dirname;
+    const distPath = path.resolve(appDir, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
