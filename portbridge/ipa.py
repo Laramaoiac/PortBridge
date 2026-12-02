@@ -18,6 +18,20 @@ import shutil
 import zipfile
 from dataclasses import dataclass, field
 
+def load_plist(data: bytes):
+    """plistlib.loads tolerante: alguns IPAs trazem plists XML com bytes NUL
+    ou lixo depois de </plist> (ex.: iTunesMetadata.plist do ZENONIA 5), que o
+    expat recusa ("not well-formed (invalid token)")."""
+    try:
+        return plistlib.loads(data)
+    except Exception:
+        if not data.startswith(b"bplist"):
+            end = data.rfind(b"</plist>")
+            if end != -1:
+                return plistlib.loads(data[:end + len(b"</plist>")])
+        raise
+
+
 PART_RE = re.compile(r"^(?P<base>.+)\.part(?P<n>\d+)$", re.IGNORECASE)
 
 # Campos do iTunesMetadata.plist que são seguros para relatório.
@@ -141,9 +155,14 @@ class IpaPackage:
             pkg.app_dir = f"Payload/{apps[0]}/"
             pkg.files = [IpaFile(i.filename, i.file_size, i.compress_size)
                          for i in z.infolist() if not i.is_dir()]
-            pkg.info = plistlib.loads(z.read(pkg.app_dir + "Info.plist"))
+            pkg.info = load_plist(z.read(pkg.app_dir + "Info.plist"))
             if "iTunesMetadata.plist" in names:
-                raw = plistlib.loads(z.read("iTunesMetadata.plist"))
+                # Metadados da loja são opcionais: um arquivo malformado não
+                # pode impedir a análise do app.
+                try:
+                    raw = load_plist(z.read("iTunesMetadata.plist"))
+                except Exception:
+                    raw = {}
                 pkg.metadata = {k: raw[k] for k in SAFE_METADATA_KEYS if k in raw}
                 pkg.redacted_metadata_keys = sorted(
                     k for k in raw if k not in pkg.metadata)

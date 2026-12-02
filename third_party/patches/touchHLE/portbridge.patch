@@ -1,5 +1,5 @@
 diff --git a/OPTIONS_HELP.txt b/OPTIONS_HELP.txt
-index 9297a5fa..072b7e64 100644
+index 9297a5f..072b7e6 100644
 --- a/OPTIONS_HELP.txt
 +++ b/OPTIONS_HELP.txt
 @@ -280,6 +280,12 @@ Other options:
@@ -16,7 +16,7 @@ index 9297a5fa..072b7e64 100644
          Ignore host OpenGL errors as queried by glGetError function.
          This only affects return value of glGetError as seen by the guest
 diff --git a/src/audio.rs b/src/audio.rs
-index fd8b35cf..b15fc378 100644
+index fd8b35c..b15fc37 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
 @@ -48,6 +48,34 @@ pub struct AudioDescription {
@@ -69,10 +69,10 @@ index fd8b35cf..b15fc378 100644
              Ok(AudioFile(AudioFileInner::Symphonia(pcm)))
          } else {
 diff --git a/src/dyld.rs b/src/dyld.rs
-index 71b8d000..f02c7b1d 100644
+index 71b8d00..7142b1b 100644
 --- a/src/dyld.rs
 +++ b/src/dyld.rs
-@@ -228,6 +228,8 @@ pub struct Dyld {
+@@ -228,9 +228,15 @@ pub struct Dyld {
      /// The `&'static str` part here is purely for debugging and could be
      /// removed in release builds if it's ever necessary.
      linked_host_functions: Vec<(&'static str, HostFunction)>,
@@ -81,7 +81,14 @@ index 71b8d000..f02c7b1d 100644
      return_to_host_routine: Option<GuestFunction>,
      thread_exit_routine: Option<GuestFunction>,
      constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static HostConstant)>,
-@@ -257,6 +259,7 @@ impl Dyld {
++    /// PortBridge (lenient): non-lazy symbols that no host dylib exports. They
++    /// get a placeholder at late linking instead of staying NULL (reading one
++    /// used to crash the game with a null-page access).
++    unresolved_constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, String)>,
+     non_lazy_host_functions: HashMap<&'static str, GuestFunction>,
+ }
+ 
+@@ -257,9 +263,11 @@ impl Dyld {
      pub fn new() -> Dyld {
          Dyld {
              linked_host_functions: Vec::new(),
@@ -89,7 +96,54 @@ index 71b8d000..f02c7b1d 100644
              return_to_host_routine: None,
              thread_exit_routine: None,
              constants_to_link_later: Vec::new(),
-@@ -641,7 +644,12 @@ impl Dyld {
++            unresolved_constants_to_link_later: Vec::new(),
+             non_lazy_host_functions: HashMap::new(),
+         }
+     }
+@@ -593,6 +601,18 @@ impl Dyld {
+                 continue;
+             }
+ 
++            if crate::objc::is_lenient() && symbol != "dyld_stub_binder" {
++                log!(
++                    "PortBridge (lenient): unresolved non-lazy symbol {:?} at {:?} in \"{}\" gets a placeholder",
++                    symbol,
++                    ptr_ptr,
++                    bin.name
++                );
++                self.unresolved_constants_to_link_later
++                    .push((ptr_ptr, symbol.to_string()));
++                continue;
++            }
++
+             log!(
+                 "Warning: unhandled non-lazy symbol {:?} at {:?} in \"{}\"",
+                 symbol,
+@@ -626,6 +646,23 @@ impl Dyld {
+             };
+             env.mem.write(symbol_ptr_ptr, symbol_ptr.cast());
+         }
++
++        // PortBridge (lenient): placeholders for symbols nobody exports. The
++        // same symbol always gets the same address (games compare notification
++        // names and dictionary keys by pointer).
++        let unresolved = std::mem::take(&mut env.dyld.unresolved_constants_to_link_later);
++        let mut placeholders: HashMap<String, ConstVoidPtr> = HashMap::new();
++        for (symbol_ptr_ptr, symbol) in unresolved {
++            let symbol_ptr = match placeholders.get(&symbol) {
++                Some(&ptr) => ptr,
++                None => {
++                    let ptr = portbridge_placeholder_constant(env, &symbol);
++                    placeholders.insert(symbol, ptr);
++                    ptr
++                }
++            };
++            env.mem.write(symbol_ptr_ptr, symbol_ptr.cast());
++        }
+     }
+ 
+     /// Return a host function that can be called to handle an SVC instruction
+@@ -641,7 +678,12 @@ impl Dyld {
      ) -> Option<HostFunction> {
          match svc {
              Self::SVC_LAZY_LINK | Self::SVC_LAZY_LINK_RET_FLAG => {
@@ -103,7 +157,7 @@ index 71b8d000..f02c7b1d 100644
              }
              Self::SVC_THREAD_EXIT | Self::SVC_RETURN_TO_HOST => unreachable!(), // don't handle here
              Self::SVC_LINKED_FUNCTIONS_BASE.. => {
-@@ -653,6 +661,7 @@ impl Dyld {
+@@ -653,6 +695,7 @@ impl Dyld {
                      panic!("Unexpected SVC #{svc} at {svc_pc:#x}");
                  };
                  log_dbg!("Call to host function, already linked: {}", symbol);
@@ -111,7 +165,7 @@ index 71b8d000..f02c7b1d 100644
                  Some(f)
              }
          }
-@@ -808,6 +817,26 @@ impl Dyld {
+@@ -808,6 +851,26 @@ impl Dyld {
              }
          }
  
@@ -138,8 +192,100 @@ index 71b8d000..f02c7b1d 100644
          panic!("Call to unimplemented function {symbol}");
      }
  
+@@ -847,6 +910,14 @@ impl Dyld {
+         Ok(function_ptr)
+     }
+ 
++    /// PortBridge: guest address of a host function that was linked through a
++    /// non-lazy symbol pointer (e.g. `___objc_personality_v0`), if any.
++    pub fn linked_host_function_addr(&self, symbol: &str) -> Option<u32> {
++        self.non_lazy_host_functions
++            .get(symbol)
++            .map(|f| f.addr_with_thumb_bit())
++    }
++
+     pub fn create_guest_function(
+         &mut self,
+         mem: &mut Mem,
+@@ -880,3 +951,76 @@ impl Dyld {
+         Ok(Ptr::from_bits(address.addr_with_thumb_bit()))
+     }
+ }
++
++/// PortBridge (lenient): value for a data symbol that no host dylib exports.
++///
++/// Known values are reproduced (identity transforms, `__mb_cur_max`, version
++/// numbers…). Names that look like Apple string constants (`kSecClass`,
++/// `NSGregorianCalendar`, `UIPasteboardChangedNotification`…) become a unique
++/// NSString with the symbol name, so they work as dictionary keys and
++/// notification names. Anything else points to a zeroed block, which is what
++/// an empty struct, a NULL callback table or a 0 number reads as.
++fn portbridge_placeholder_constant(env: &mut Environment, symbol: &str) -> ConstVoidPtr {
++    fn floats(env: &mut Environment, values: &[f32]) -> ConstVoidPtr {
++        let ptr: MutPtr<f32> = env.mem.calloc(64.max(values.len() as GuestUSize * 4)).cast();
++        for (i, &value) in values.iter().enumerate() {
++            env.mem.write(ptr + i as GuestUSize, value);
++        }
++        ptr.cast().cast_const()
++    }
++    fn double(env: &mut Environment, value: f64) -> ConstVoidPtr {
++        let ptr: MutPtr<f64> = env.mem.calloc(64).cast();
++        env.mem.write(ptr, value);
++        ptr.cast().cast_const()
++    }
++
++    let name = symbol.strip_prefix('_').unwrap_or(symbol);
++    match name {
++        "__mb_cur_max" => return env.mem.alloc_and_write(1i32).cast().cast_const(),
++        "CATransform3DIdentity" => {
++            return floats(
++                env,
++                &[
++                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
++                ],
++            )
++        }
++        "CGAffineTransformIdentity" => return floats(env, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
++        "UIScrollViewDecelerationRateNormal" => return floats(env, &[0.998]),
++        "UIScrollViewDecelerationRateFast" => return floats(env, &[0.99]),
++        "UIWindowLevelNormal" => return floats(env, &[0.0]),
++        "UIWindowLevelStatusBar" => return floats(env, &[1000.0]),
++        "UIWindowLevelAlert" => return floats(env, &[2000.0]),
++        // iOS 4.3-era values: games compare against these to pick code paths
++        "kCFCoreFoundationVersionNumber" => return double(env, 550.52),
++        "NSFoundationVersionNumber" => return double(env, 751.49),
++        "in6addr_loopback" => {
++            let ptr: MutPtr<u8> = env.mem.calloc(64).cast();
++            env.mem.write(ptr + 15, 1u8);
++            return ptr.cast().cast_const();
++        }
++        _ => (),
++    }
++
++    const STRUCT_HINTS: &[&str] = &[
++        "CallBacks", "Zero", "Identity", "in6addr", "dispatch", "VersionNumber", "personality",
++    ];
++    const STRING_SUFFIXES: &[&str] = &[
++        "Key", "Notification", "Domain", "Name", "Identifier", "Calendar", "Mode", "Type",
++        "Value", "Attribute", "Attributes", "Class", "Data", "Account", "Service", "Label",
++        "Group", "Twitter", "Facebook",
++    ];
++    let starts_like_k_constant = name.starts_with('k')
++        && name.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase());
++    let looks_like_string = !name.starts_with('_')
++        && !STRUCT_HINTS.iter().any(|hint| name.contains(hint))
++        && (starts_like_k_constant || STRING_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)));
++
++    if looks_like_string {
++        let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
++        let string = ns_string::get_static_str(env, leaked);
++        env.mem.alloc_and_write(string).cast().cast_const()
++    } else {
++        env.mem.calloc(256).cast_const()
++    }
++}
 diff --git a/src/environment.rs b/src/environment.rs
-index 131c45d6..2cf8ccbe 100644
+index 131c45d..7b633f7 100644
 --- a/src/environment.rs
 +++ b/src/environment.rs
 @@ -497,6 +497,26 @@ impl Environment {
@@ -169,7 +315,33 @@ index 131c45d6..2cf8ccbe 100644
          let entry_point_addr = executable
              .entry_point_pc
              .ok_or_else(|| {
-@@ -1608,7 +1628,38 @@ impl Environment {
+@@ -940,6 +960,25 @@ impl Environment {
+         )
+     }
+ 
++    /// PortBridge: identifies the guest stack segment (the run of guest frames
++    /// between two host frames) containing the frame `fp`, by the frame
++    /// pointer of its outermost frame. Unlike the return addresses used by
++    /// [Self::stack_for_longjmp], this is the same from anywhere in the frame.
++    pub fn portbridge_segment_id(&self, mut lr: u32, fp: u32) -> Option<u32> {
++        let stack_range = self.threads[self.current_thread].stack.clone()?;
++        let return_to_host_routine_addr = self.dyld.return_to_host_routine().addr_with_thumb_bit();
++        let mut fp: mem::ConstPtr<u8> = mem::Ptr::from_bits(fp);
++        let mut outermost = None;
++        let mut guard = 0;
++        while stack_range.contains(&fp.to_bits()) && lr != return_to_host_routine_addr && guard < 100_000 {
++            guard += 1;
++            outermost = Some(fp.to_bits());
++            lr = self.mem.read((fp + 4).cast());
++            fp = self.mem.read(fp.cast());
++        }
++        outermost
++    }
++
+     pub fn stack_for_longjmp(&self, mut lr: u32, fp: u32) -> Vec<u32> {
+         let stack_range = self.threads[self.current_thread].stack.clone().unwrap();
+         let mut frames = Vec::new();
+@@ -1608,7 +1647,56 @@ impl Environment {
                              svc_pc,
                              svc,
                          ) {
@@ -180,7 +352,25 @@ index 131c45d6..2cf8ccbe 100644
 +                                // was before the call.
 +                                let saved_regs = *self.cpu.regs();
 +                                let saved_cpsr = self.cpu.cpsr();
-+                                if crate::objc::run_guarded(|| f.call_from_guest(self)).is_err() {
++                                let segment = crate::objc::exception_boundary_enter(self);
++                                let result = crate::objc::run_guarded(|| f.call_from_guest(self));
++                                crate::objc::exception_boundary_exit();
++                                let outcome = if result.is_err() {
++                                    crate::objc::exception_boundary_after_error(
++                                        self,
++                                        segment,
++                                        &saved_regs,
++                                        saved_cpsr,
++                                    )
++                                } else {
++                                    crate::objc::ExceptionBoundaryOutcome::NotOurs
++                                };
++                                if let crate::objc::ExceptionBoundaryOutcome::Propagate = outcome {
++                                    std::panic::resume_unwind(Box::new(crate::objc::ObjcUnwind));
++                                }
++                                if result.is_err()
++                                    && matches!(outcome, crate::objc::ExceptionBoundaryOutcome::NotOurs)
++                                {
 +                                    let symbol = self.dyld.last_host_symbol;
 +                                    let message = if symbol.starts_with("objc_msgSend") {
 +                                        crate::objc::last_host_message().map(|(class, sel)| {
@@ -209,8 +399,59 @@ index 131c45d6..2cf8ccbe 100644
                              if let Some(len) = self.options.zero_stack_after_guest_to_host_call {
                                  log_once!("Applying zeroing of stack after guest to host call.");
                                  let start = self.cpu.regs()[cpu::Cpu::SP] - len;
+@@ -1637,6 +1725,42 @@ impl Environment {
+         }
+     }
+ 
++    /// PortBridge diagnostics: with `PORTBRIDGE_PC_SAMPLE` set, logs every two
++    /// seconds where the guest CPU is (pc/lr/sp) and what each thread is
++    /// blocked on. Used by the lab to find where a game is stuck.
++    fn portbridge_sample(&self) {
++        use std::sync::{LazyLock, Mutex};
++        use std::time::{Duration, Instant};
++        static ENABLED: LazyLock<bool> =
++            LazyLock::new(|| std::env::var_os("PORTBRIDGE_PC_SAMPLE").is_some());
++        static LAST: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
++        if !*ENABLED {
++            return;
++        }
++        let mut last = LAST.lock().unwrap();
++        if last.elapsed() < Duration::from_secs(2) {
++            return;
++        }
++        *last = Instant::now();
++        let regs = self.cpu.regs();
++        let threads: Vec<String> = self
++            .threads
++            .iter()
++            .enumerate()
++            .map(|(i, t)| format!("{}:{:?}", i, t.blocked_by))
++            .collect();
++        log!(
++            "PortBridge sample: thread {} pc {:#x} lr {:#x} sp {:#x} r0 {:#x} r1 {:#x} | {}",
++            self.current_thread,
++            self.cpu.pc_with_thumb_bit().addr_with_thumb_bit(),
++            regs[14],
++            regs[13],
++            regs[0],
++            regs[1],
++            threads.join(" ")
++        );
++    }
++
+     fn run_inner(&mut self) {
+         let initial_thread = self.current_thread;
+         assert!(self.threads[initial_thread].is_running());
+@@ -1650,6 +1774,7 @@ impl Environment {
+                 let state = self
+                     .cpu
+                     .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
++                self.portbridge_sample();
+ 
+                 match self.handle_cpu_state(state) {
+                     ThreadNextAction::Continue => {
 diff --git a/src/frameworks.rs b/src/frameworks.rs
-index 30c70c09..a2957250 100644
+index 30c70c0..a295725 100644
 --- a/src/frameworks.rs
 +++ b/src/frameworks.rs
 @@ -53,6 +53,8 @@ pub struct State {
@@ -223,7 +464,7 @@ index 30c70c09..a2957250 100644
  
  /// Container for thread local state of various child modules
 diff --git a/src/frameworks/audio_toolbox/audio_services.rs b/src/frameworks/audio_toolbox/audio_services.rs
-index b8469b54..1d22e1c8 100644
+index b8469b5..1d22e1c 100644
 --- a/src/frameworks/audio_toolbox/audio_services.rs
 +++ b/src/frameworks/audio_toolbox/audio_services.rs
 @@ -141,7 +141,8 @@ fn AudioServicesGetProperty(
@@ -237,7 +478,7 @@ index b8469b54..1d22e1c8 100644
          let (state, context) =
              State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
 diff --git a/src/frameworks/audio_toolbox/extended_audio_file.rs b/src/frameworks/audio_toolbox/extended_audio_file.rs
-index f973abf6..f224f967 100644
+index f973abf..f224f96 100644
 --- a/src/frameworks/audio_toolbox/extended_audio_file.rs
 +++ b/src/frameworks/audio_toolbox/extended_audio_file.rs
 @@ -55,6 +55,63 @@ type ExtAudioFileRef = MutPtr<OpaqueExtAudioFile>;
@@ -562,7 +803,7 @@ index f973abf6..f224f967 100644
      export_c_func!(ExtAudioFileDispose(_)),
  ];
 diff --git a/src/frameworks/core_animation/composition.rs b/src/frameworks/core_animation/composition.rs
-index 84706130..bb38a044 100644
+index 8470613..bb38a04 100644
 --- a/src/frameworks/core_animation/composition.rs
 +++ b/src/frameworks/core_animation/composition.rs
 @@ -70,6 +70,9 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
@@ -588,7 +829,7 @@ index 84706130..bb38a044 100644
          .into_iter()
          .map(|window| {
 diff --git a/src/frameworks/core_foundation.rs b/src/frameworks/core_foundation.rs
-index 205be446..2a0f17b4 100644
+index 205be44..2a0f17b 100644
 --- a/src/frameworks/core_foundation.rs
 +++ b/src/frameworks/core_foundation.rs
 @@ -24,6 +24,7 @@ pub mod cf_dictionary;
@@ -624,7 +865,7 @@ index 205be446..2a0f17b4 100644
          cf_type::FUNCTIONS,
          cf_url::FUNCTIONS,
 diff --git a/src/frameworks/core_foundation/cf_bundle.rs b/src/frameworks/core_foundation/cf_bundle.rs
-index 29253506..ac581f63 100644
+index 2925350..ac581f6 100644
 --- a/src/frameworks/core_foundation/cf_bundle.rs
 +++ b/src/frameworks/core_foundation/cf_bundle.rs
 @@ -104,7 +104,9 @@ fn CFBundleCopyResourceURL(
@@ -640,7 +881,7 @@ index 29253506..ac581f63 100644
  pub fn CFBundleCopyBundleLocalizations(env: &mut Environment, bundle: CFBundleRef) -> CFArrayRef {
 diff --git a/src/frameworks/core_foundation/cf_read_stream.rs b/src/frameworks/core_foundation/cf_read_stream.rs
 new file mode 100644
-index 00000000..170c3e86
+index 0000000..170c3e8
 --- /dev/null
 +++ b/src/frameworks/core_foundation/cf_read_stream.rs
 @@ -0,0 +1,129 @@
@@ -774,7 +1015,7 @@ index 00000000..170c3e86
 +    export_c_func!(CFReadStreamClose(_)),
 +];
 diff --git a/src/frameworks/core_foundation/cf_run_loop_timer.rs b/src/frameworks/core_foundation/cf_run_loop_timer.rs
-index 95e83e7b..bcfa821f 100644
+index 95e83e7..bcfa821 100644
 --- a/src/frameworks/core_foundation/cf_run_loop_timer.rs
 +++ b/src/frameworks/core_foundation/cf_run_loop_timer.rs
 @@ -16,7 +16,7 @@ use crate::frameworks::core_foundation::time::{CFAbsoluteTime, CFTimeInterval};
@@ -872,7 +1113,7 @@ index 95e83e7b..bcfa821f 100644
  
  /// Belongs to _touchHLE_CFTimerTarget
 diff --git a/src/frameworks/core_foundation/cf_string.rs b/src/frameworks/core_foundation/cf_string.rs
-index d763aeaa..481f7f68 100644
+index d763aea..481f7f6 100644
 --- a/src/frameworks/core_foundation/cf_string.rs
 +++ b/src/frameworks/core_foundation/cf_string.rs
 @@ -32,6 +32,11 @@ pub const kCFStringEncodingUTF16: CFStringEncoding = kCFStringEncodingUnicode;
@@ -908,7 +1149,7 @@ index d763aeaa..481f7f68 100644
      }
  }
 diff --git a/src/frameworks/core_foundation/cf_type.rs b/src/frameworks/core_foundation/cf_type.rs
-index 27021b57..56f5286e 100644
+index 27021b5..56f5286 100644
 --- a/src/frameworks/core_foundation/cf_type.rs
 +++ b/src/frameworks/core_foundation/cf_type.rs
 @@ -19,6 +19,7 @@ pub fn CFRetain(env: &mut Environment, object: CFTypeRef) -> CFTypeRef {
@@ -920,7 +1161,7 @@ index 27021b57..56f5286e 100644
  }
  
 diff --git a/src/frameworks/core_foundation/cf_url.rs b/src/frameworks/core_foundation/cf_url.rs
-index 4435cc49..44051be7 100644
+index 4435cc4..44051be 100644
 --- a/src/frameworks/core_foundation/cf_url.rs
 +++ b/src/frameworks/core_foundation/cf_url.rs
 @@ -10,7 +10,7 @@
@@ -1021,7 +1262,7 @@ index 4435cc49..44051be7 100644
      export_c_func!(CFURLCreateFromFileSystemRepresentation(_, _, _, _)),
      export_c_func!(CFURLCreateWithBytes(_, _, _, _, _)),
 diff --git a/src/frameworks/core_foundation/time.rs b/src/frameworks/core_foundation/time.rs
-index 1378dd8e..d0cb7613 100644
+index 1378dd8..d0cb761 100644
 --- a/src/frameworks/core_foundation/time.rs
 +++ b/src/frameworks/core_foundation/time.rs
 @@ -41,7 +41,7 @@ impl_GuestRet_for_large_struct!(CFGregorianDate);
@@ -1033,8 +1274,105 @@ index 1378dd8e..d0cb7613 100644
      SystemTime::now()
          .duration_since(apple_epoch())
          .unwrap()
+diff --git a/src/frameworks/core_graphics.rs b/src/frameworks/core_graphics.rs
+index 051b870..a75cd95 100644
+--- a/src/frameworks/core_graphics.rs
++++ b/src/frameworks/core_graphics.rs
+@@ -15,6 +15,7 @@ pub mod cg_color_space;
+ pub mod cg_context;
+ pub mod cg_data_provider;
+ pub mod cg_font;
++pub mod portbridge_core_text;
+ pub mod cg_geometry;
+ pub mod cg_image;
+ 
+@@ -27,6 +28,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+         cg_color_space::CLASSES,
+         cg_context::CLASSES,
+         cg_font::CLASSES,
++        portbridge_core_text::CLASSES,
+         cg_image::CLASSES,
+     ],
+     constant_exports: &[
+@@ -42,6 +44,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+         cg_context::FUNCTIONS,
+         cg_data_provider::FUNCTIONS,
+         cg_font::FUNCTIONS,
++        portbridge_core_text::FUNCTIONS,
+         cg_geometry::FUNCTIONS,
+         cg_image::FUNCTIONS,
+     ],
+diff --git a/src/frameworks/core_graphics/cg_color.rs b/src/frameworks/core_graphics/cg_color.rs
+index 11a96fb..863f0bd 100644
+--- a/src/frameworks/core_graphics/cg_color.rs
++++ b/src/frameworks/core_graphics/cg_color.rs
+@@ -124,7 +124,41 @@ fn CGColorEqualToColor(env: &mut Environment, a: CGColorRef, b: CGColorRef) -> b
+     to_rgba(&env.objc, a) == to_rgba(&env.objc, b)
+ }
+ 
++/// PortBridge: `CGColorGetComponents` returns a pointer owned by the color.
++/// The components (RGBA) are written to guest memory once per color object.
++fn CGColorGetComponents(env: &mut Environment, color: CGColorRef) -> crate::mem::ConstPtr<CGFloat> {
++    use std::collections::HashMap;
++    use std::sync::{LazyLock, Mutex};
++    static CACHE: LazyLock<Mutex<HashMap<u32, u32>>> = LazyLock::new(Default::default);
++    if color.is_null() {
++        return crate::mem::Ptr::null();
++    }
++    let &CGColorHostObject { r, g, b, a, .. } = env.objc.borrow(color);
++    let key = color.to_bits();
++    let ptr: MutPtr<CGFloat> = match CACHE.lock().unwrap().get(&key) {
++        Some(&addr) => crate::mem::Ptr::from_bits(addr),
++        None => env.mem.alloc(16).cast(),
++    };
++    CACHE.lock().unwrap().insert(key, ptr.to_bits());
++    for (i, v) in [r, g, b, a].into_iter().enumerate() {
++        env.mem.write(ptr + i as crate::mem::GuestUSize, v);
++    }
++    ptr.cast_const()
++}
++fn CGColorGetNumberOfComponents(_env: &mut Environment, _color: CGColorRef) -> crate::mem::GuestUSize {
++    4
++}
++fn CGColorGetAlpha(env: &mut Environment, color: CGColorRef) -> CGFloat {
++    if color.is_null() {
++        return 0.0;
++    }
++    env.objc.borrow::<CGColorHostObject>(color).a
++}
++
+ pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(CGColorGetComponents(_)),
++    export_c_func!(CGColorGetNumberOfComponents(_)),
++    export_c_func!(CGColorGetAlpha(_)),
+     export_c_func!(CGColorRetain(_)),
+     export_c_func!(CGColorRelease(_)),
+     export_c_func!(CGColorCreate(_, _)),
+diff --git a/src/frameworks/core_graphics/cg_geometry.rs b/src/frameworks/core_graphics/cg_geometry.rs
+index 0d29554..3da847f 100644
+--- a/src/frameworks/core_graphics/cg_geometry.rs
++++ b/src/frameworks/core_graphics/cg_geometry.rs
+@@ -353,6 +353,10 @@ pub const CGRectNull: CGRect = CGRect {
+ fn CGRectIsNull(_env: &mut Environment, rect: CGRect) -> bool {
+     rect == CGRectNull
+ }
++/// PortBridge: a rect is empty if it is null or has no area.
++fn CGRectIsEmpty(_env: &mut Environment, rect: CGRect) -> bool {
++    rect == CGRectNull || rect.size.width == 0.0 || rect.size.height == 0.0
++}
+ 
+ fn CGRectOffset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
+     assert!(rect != CGRectNull); // TODO
+@@ -424,6 +428,7 @@ pub const FUNCTIONS: FunctionExports = &[
+     export_c_func!(CGRectGetWidth(_)),
+     export_c_func!(CGRectMake(_, _, _, _)),
+     export_c_func!(CGRectIsNull(_)),
++    export_c_func!(CGRectIsEmpty(_)),
+     export_c_func!(CGRectOffset(_, _, _)),
+     export_c_func!(CGRectInset(_, _, _)),
+     export_c_func!(CGRectIntegral(_)),
 diff --git a/src/frameworks/core_graphics/cg_image.rs b/src/frameworks/core_graphics/cg_image.rs
-index a6b936a3..02aa0031 100644
+index a6b936a..02aa003 100644
 --- a/src/frameworks/core_graphics/cg_image.rs
 +++ b/src/frameworks/core_graphics/cg_image.rs
 @@ -205,11 +205,19 @@ fn CGImageCreateWithJPEGDataProvider(
@@ -1059,8 +1397,308 @@ index a6b936a3..02aa0031 100644
  }
  
  fn CGImageGetColorSpace(env: &mut Environment, _image: CGImageRef) -> CGColorSpaceRef {
+diff --git a/src/frameworks/core_graphics/portbridge_core_text.rs b/src/frameworks/core_graphics/portbridge_core_text.rs
+new file mode 100644
+index 0000000..3a06eb0
+--- /dev/null
++++ b/src/frameworks/core_graphics/portbridge_core_text.rs
+@@ -0,0 +1,294 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! PortBridge: a minimal Core Text (`CTFont`) and `CGFontCreateWithFontName`.
++//!
++//! Game engines that rasterize their own text (the GAMEVIL engine's
++//! `CGxFont`/`CGxGlyphInfo` in ZENONIA 4, for example) only use Core Text to
++//! look up glyphs and metrics, then draw with `CGContextShowGlyphsAtPoint`,
++//! which touchHLE already implements on top of its bundled fonts. Without
++//! these functions every lookup returned 0 ("no glyph") and the engine kept
++//! searching for a font that could draw the text, forever.
++
++use super::cg_font::{CGFontHostObject, CGFontRef, CGFontRelease, CGFontRetain, CGGlyph};
++use super::{CGFloat, CGSize};
++use crate::dyld::{export_c_func, FunctionExports};
++use crate::font::Font;
++use crate::frameworks::core_foundation::cf_string::CFStringRef;
++use crate::frameworks::core_foundation::CFTypeRef;
++use crate::frameworks::foundation::{ns_string, unichar};
++use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr};
++use crate::objc::{id, nil, objc_classes, ClassExports, HostObject};
++use crate::Environment;
++
++type CTFontRef = CFTypeRef;
++
++pub struct CTFontHostObject {
++    cg_font: CGFontRef,
++    size: CGFloat,
++}
++impl HostObject for CTFontHostObject {}
++
++pub const CLASSES: ClassExports = objc_classes! {
++
++(env, this, _cmd);
++
++@implementation _touchHLE_CTFont: NSObject
++
++- (())dealloc {
++    let cg_font = env.objc.borrow::<CTFontHostObject>(this).cg_font;
++    CGFontRelease(env, cg_font);
++    env.objc.dealloc_object(this, &mut env.mem)
++}
++
++@end
++
++};
++
++/// Picks one of touchHLE's bundled fonts for a PostScript/family name.
++fn font_for_name(name: &str) -> Font {
++    let lower = name.to_ascii_lowercase();
++    let bold = lower.contains("bold") || lower.contains("heavy") || lower.contains("black");
++    let italic = lower.contains("italic") || lower.contains("oblique");
++    let cjk = ["gothic", "hiragino", "heiti", "mincho", "song", "ming", "kai", "apple sd", "sd gothic"]
++        .iter()
++        .any(|hint| lower.contains(hint));
++    let serif = ["times", "georgia", "serif", "palatino", "baskerville"]
++        .iter()
++        .any(|hint| lower.contains(hint))
++        && !lower.contains("sans");
++    let mono = ["courier", "mono", "menlo"].iter().any(|hint| lower.contains(hint));
++    match (cjk, mono, serif, bold, italic) {
++        (true, _, _, true, _) => Font::sans_bold_ja(),
++        (true, _, _, false, _) => Font::sans_regular_ja(),
++        (_, true, _, true, true) => Font::mono_bold_italic(),
++        (_, true, _, true, false) => Font::mono_bold(),
++        (_, true, _, false, true) => Font::mono_italic(),
++        (_, true, _, false, false) => Font::mono_regular(),
++        (_, _, true, true, true) => Font::serif_bold_italic(),
++        (_, _, true, true, false) => Font::serif_bold(),
++        (_, _, true, false, true) => Font::serif_italic(),
++        (_, _, true, false, false) => Font::serif_regular(),
++        (_, _, _, true, true) => Font::sans_bold_italic(),
++        (_, _, _, true, false) => Font::sans_bold(),
++        (_, _, _, false, true) => Font::sans_italic(),
++        (_, _, _, false, false) => Font::sans_regular(),
++    }
++}
++
++fn new_cg_font(env: &mut Environment, font: Font) -> CGFontRef {
++    let host_obj = Box::new(CGFontHostObject { font });
++    let class = env.objc.get_known_class("_touchHLE_CGFont", &mut env.mem);
++    env.objc.alloc_object(class, host_obj, &mut env.mem)
++}
++
++fn new_ct_font(env: &mut Environment, cg_font: CGFontRef, size: CGFloat) -> CTFontRef {
++    CGFontRetain(env, cg_font);
++    let size = if size > 0.0 { size } else { 12.0 };
++    let host_obj = Box::new(CTFontHostObject { cg_font, size });
++    let class = env.objc.get_known_class("_touchHLE_CTFont", &mut env.mem);
++    env.objc.alloc_object(class, host_obj, &mut env.mem)
++}
++
++fn name_or_default(env: &mut Environment, name: CFStringRef) -> String {
++    if name.is_null() {
++        "Helvetica".to_string()
++    } else {
++        ns_string::to_rust_string(env, name).to_string()
++    }
++}
++
++fn CGFontCreateWithFontName(env: &mut Environment, name: CFStringRef) -> CGFontRef {
++    let name = name_or_default(env, name);
++    log_dbg!("CGFontCreateWithFontName({:?})", name);
++    new_cg_font(env, font_for_name(&name))
++}
++
++fn CTFontCreateWithGraphicsFont(
++    env: &mut Environment,
++    graphics_font: CGFontRef,
++    size: CGFloat,
++    _matrix: ConstVoidPtr,
++    _attributes: ConstVoidPtr,
++) -> CTFontRef {
++    if graphics_font.is_null() {
++        let cg_font = new_cg_font(env, Font::sans_regular());
++        let font = new_ct_font(env, cg_font, size);
++        CGFontRelease(env, cg_font);
++        return font;
++    }
++    new_ct_font(env, graphics_font, size)
++}
++
++fn CTFontCreateWithName(
++    env: &mut Environment,
++    name: CFStringRef,
++    size: CGFloat,
++    _matrix: ConstVoidPtr,
++) -> CTFontRef {
++    let name = name_or_default(env, name);
++    let cg_font = new_cg_font(env, font_for_name(&name));
++    let font = new_ct_font(env, cg_font, size);
++    CGFontRelease(env, cg_font);
++    font
++}
++
++/// The fallback font for a string: the same font (the bundled fonts are the
++/// only ones there are).
++fn CTFontCreateForString(
++    env: &mut Environment,
++    current_font: CTFontRef,
++    _string: CFStringRef,
++    _range_location: i32,
++    _range_length: i32,
++) -> CTFontRef {
++    if current_font.is_null() {
++        return CTFontCreateWithName(env, nil, 12.0, ConstVoidPtr::null());
++    }
++    let &CTFontHostObject { cg_font, size } = env.objc.borrow(current_font);
++    new_ct_font(env, cg_font, size)
++}
++
++fn with_font<R>(env: &mut Environment, font: CTFontRef, f: impl FnOnce(&Font, CGFloat) -> R) -> R {
++    let &CTFontHostObject { cg_font, size } = env.objc.borrow(font);
++    let font = &env.objc.borrow::<CGFontHostObject>(cg_font).font;
++    f(font, size)
++}
++
++fn CTFontGetGlyphsForCharacters(
++    env: &mut Environment,
++    font: CTFontRef,
++    characters: ConstPtr<unichar>,
++    glyphs: MutPtr<CGGlyph>,
++    count: GuestUSize,
++) -> bool {
++    if font.is_null() {
++        return false;
++    }
++    let chars: Vec<unichar> = (0..count).map(|i| env.mem.read(characters + i)).collect();
++    let ids: Vec<u16> = with_font(env, font, |f, _| {
++        chars.iter().map(|&c| f.glyph_id_for_char(c).0).collect()
++    });
++    for (i, &id) in ids.iter().enumerate() {
++        if !glyphs.is_null() {
++            env.mem.write(glyphs + i as GuestUSize, id);
++        }
++        if id == 0 && chars[i] > 0x20 {
++            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                log!(
++                    "PortBridge: no bundled glyph for U+{:04X} (and possibly others); drawn blank",
++                    chars[i]
++                );
++            }
++        }
++    }
++    // Always "found": the bundled fonts are the only fonts there are, so
++    // reporting a missing glyph only made engines (GAMEVIL's CGxGlyphInfo)
++    // create fallback fonts forever.
++    true
++}
++
++fn CTFontGetAdvancesForGlyphs(
++    env: &mut Environment,
++    font: CTFontRef,
++    _orientation: i32,
++    glyphs: ConstPtr<CGGlyph>,
++    advances: MutPtr<CGSize>,
++    count: GuestUSize,
++) -> f64 {
++    if font.is_null() {
++        return 0.0;
++    }
++    let ids: Vec<u16> = (0..count).map(|i| env.mem.read(glyphs + i)).collect();
++    let widths: Vec<f32> = with_font(env, font, |f, size| {
++        let scale = size / f.units_per_em() as f32;
++        ids.iter()
++            .map(|&id| f.glyph_hor_advance(id).unwrap_or(0) as f32 * scale)
++            .collect()
++    });
++    let mut total = 0.0f64;
++    for (i, &width) in widths.iter().enumerate() {
++        if !advances.is_null() {
++            env.mem.write(advances + i as GuestUSize, CGSize { width, height: 0.0 });
++        }
++        total += width as f64;
++    }
++    total
++}
++
++fn CTFontGetSize(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    if font.is_null() {
++        return 0.0;
++    }
++    env.objc.borrow::<CTFontHostObject>(font).size
++}
++fn CTFontGetAscent(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    if font.is_null() {
++        return 0.0;
++    }
++    with_font(env, font, |f, size| f.ascent(size))
++}
++fn CTFontGetDescent(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    if font.is_null() {
++        return 0.0;
++    }
++    // rusttype's descent is negative; Core Text reports a positive distance.
++    with_font(env, font, |f, size| -f.descent(size))
++}
++fn CTFontGetLeading(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    if font.is_null() {
++        return 0.0;
++    }
++    with_font(env, font, |f, size| f.line_gap(size))
++}
++fn CTFontGetCapHeight(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    CTFontGetSize(env, font) * 0.7
++}
++fn CTFontGetXHeight(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    CTFontGetSize(env, font) * 0.5
++}
++fn CTFontGetUnderlinePosition(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    -CTFontGetSize(env, font) * 0.1
++}
++fn CTFontGetUnderlineThickness(env: &mut Environment, font: CTFontRef) -> CGFloat {
++    CTFontGetSize(env, font) * 0.05
++}
++fn CTFontCopyDisplayName(env: &mut Environment, _font: CTFontRef) -> CFStringRef {
++    ns_string::from_rust_string(env, "Helvetica".to_string())
++}
++fn CTFontCopyPostScriptName(env: &mut Environment, _font: CTFontRef) -> CFStringRef {
++    ns_string::from_rust_string(env, "Helvetica".to_string())
++}
++fn CTFontCopyGraphicsFont(env: &mut Environment, font: CTFontRef, _attributes: ConstVoidPtr) -> CGFontRef {
++    if font.is_null() {
++        return nil;
++    }
++    let cg_font = env.objc.borrow::<CTFontHostObject>(font).cg_font;
++    CGFontRetain(env, cg_font)
++}
++
++#[allow(dead_code)]
++fn _unused(_: id) {}
++
++pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(CGFontCreateWithFontName(_)),
++    export_c_func!(CTFontCreateWithGraphicsFont(_, _, _, _)),
++    export_c_func!(CTFontCreateWithName(_, _, _)),
++    export_c_func!(CTFontCreateForString(_, _, _, _)),
++    export_c_func!(CTFontGetGlyphsForCharacters(_, _, _, _)),
++    export_c_func!(CTFontGetAdvancesForGlyphs(_, _, _, _, _)),
++    export_c_func!(CTFontGetSize(_)),
++    export_c_func!(CTFontGetAscent(_)),
++    export_c_func!(CTFontGetDescent(_)),
++    export_c_func!(CTFontGetLeading(_)),
++    export_c_func!(CTFontGetCapHeight(_)),
++    export_c_func!(CTFontGetXHeight(_)),
++    export_c_func!(CTFontGetUnderlinePosition(_)),
++    export_c_func!(CTFontGetUnderlineThickness(_)),
++    export_c_func!(CTFontCopyDisplayName(_)),
++    export_c_func!(CTFontCopyPostScriptName(_)),
++    export_c_func!(CTFontCopyGraphicsFont(_, _)),
++];
 diff --git a/src/frameworks/foundation.rs b/src/frameworks/foundation.rs
-index 441c5074..d112ca7e 100644
+index 441c507..d112ca7 100644
 --- a/src/frameworks/foundation.rs
 +++ b/src/frameworks/foundation.rs
 @@ -44,6 +44,7 @@ pub mod ns_notification_center;
@@ -1080,7 +1718,7 @@ index 441c5074..d112ca7e 100644
          ns_null::CLASSES,
          ns_method_signature::CLASSES,
 diff --git a/src/frameworks/foundation/ns_array.rs b/src/frameworks/foundation/ns_array.rs
-index a23f2847..a1925547 100644
+index a23f284..a192554 100644
 --- a/src/frameworks/foundation/ns_array.rs
 +++ b/src/frameworks/foundation/ns_array.rs
 @@ -248,6 +248,12 @@ pub const CLASSES: ClassExports = objc_classes! {
@@ -1115,7 +1753,7 @@ index a23f2847..a1925547 100644
  
  // Our private subclass that is the single implementation of NSArray for the
 diff --git a/src/frameworks/foundation/ns_dictionary.rs b/src/frameworks/foundation/ns_dictionary.rs
-index 7e494450..6d705209 100644
+index 7e49445..6d70520 100644
 --- a/src/frameworks/foundation/ns_dictionary.rs
 +++ b/src/frameworks/foundation/ns_dictionary.rs
 @@ -381,6 +381,20 @@ pub const CLASSES: ClassExports = objc_classes! {
@@ -1167,9 +1805,98 @@ index 7e494450..6d705209 100644
  @end
  
  // Our private subclass that is the single implementation of NSDictionary for
+diff --git a/src/frameworks/foundation/ns_error.rs b/src/frameworks/foundation/ns_error.rs
+index 5dea6a3..7ff22a9 100644
+--- a/src/frameworks/foundation/ns_error.rs
++++ b/src/frameworks/foundation/ns_error.rs
+@@ -7,7 +7,8 @@
+ use crate::dyld::{ConstantExports, HostConstant};
+ use crate::frameworks::foundation::{ns_string, NSInteger};
+ use crate::objc::{
+-    autorelease, id, msg, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
++    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
++    NSZonePtr,
+ };
+ 
+ /// `NSString*`
+@@ -119,3 +120,15 @@ pub const CONSTANTS: ConstantExports = &[
+         HostConstant::NSString(NSOSStatusErrorDomain),
+     ),
+ ];
++
++/// PortBridge: fills an `NSError **` out-parameter (if not NULL) with an
++/// autoreleased `NSCocoaErrorDomain` error, instead of aborting on it.
++/// Codes: 260 = NSFileReadNoSuchFileError, 512 = NSFileWriteUnknownError.
++pub fn set_error_out(env: &mut crate::Environment, error: crate::mem::MutPtr<id>, code: NSInteger) {
++    if error.is_null() {
++        return;
++    }
++    let domain = ns_string::get_static_str(env, "NSCocoaErrorDomain");
++    let err: id = msg_class![env; NSError errorWithDomain:domain code:code userInfo:nil];
++    env.mem.write(error, err);
++}
+diff --git a/src/frameworks/foundation/ns_file_manager.rs b/src/frameworks/foundation/ns_file_manager.rs
+index badfe8d..565a160 100644
+--- a/src/frameworks/foundation/ns_file_manager.rs
++++ b/src/frameworks/foundation/ns_file_manager.rs
+@@ -254,7 +254,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+             true
+         }
+         Err(err) => {
+-            assert!(error.is_null()); // TODO
++            crate::frameworks::foundation::ns_error::set_error_out(env, error, 512);
+             log!(
+                 "Warning: createDirectoryAtPath {} failed with {:?}, returning false",
+                 path_str,
+@@ -362,12 +362,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+     let data = match env.fs.read(GuestPath::new(src.as_ref())) {
+         Ok(d) => d,
+         Err(_) => {
+-            assert!(error.is_null()); // TODO
++            crate::frameworks::foundation::ns_error::set_error_out(env, error, 260);
+             return false;
+         }
+     };
+     if env.fs.write(GuestPath::new(dst.as_ref()), &data).is_err() {
+-        assert!(error.is_null()); // TODO
++        crate::frameworks::foundation::ns_error::set_error_out(env, error, 260);
+         return false;
+     }
+     true
+@@ -395,7 +395,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+ 
+ - (id)attributesOfItemAtPath:(id)path // NSString *
+                        error:(MutPtr<id>)error { // NSError **
+-    assert!(error.is_null()); // TODO
++    // PortBridge: error is filled below if the item does not exist
+ 
+     // TODO: other attributes
+     log_once!("Warning: NSFileManager attributesOfItemAtPath:error: returns only NSFileType, NSFileModificationDate and NSFileSize attributes!");
+@@ -405,7 +405,11 @@ pub const CLASSES: ClassExports = objc_classes! {
+     log_dbg!("[(NSFileManager *){:?} attributesOfItemAtPath:{} error:{:?}]", this, path, error);
+     let guest_path = GuestPath::new(&path);
+ 
+-    file_attributes_common(env, guest_path)
++    let attrs = file_attributes_common(env, guest_path);
++    if attrs == nil {
++        crate::frameworks::foundation::ns_error::set_error_out(env, error, 260);
++    }
++    attrs
+ }
+ 
+ - (id)attributesOfFileSystemForPath:(id)_path
+@@ -413,7 +417,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+     // TODO: other attributes
+     log_once!("Warning: NSFileManager attributesOfFileSystemForPath:error: returns only NSFileSystemFreeSize attribute!");
+ 
+-    assert!(error.is_null()); // TODO
++    // PortBridge: always succeeds; NSError** is never written
+ 
+     let dict = msg_class![env; NSMutableDictionary new];
+ 
 diff --git a/src/frameworks/foundation/ns_ordered_set.rs b/src/frameworks/foundation/ns_ordered_set.rs
 new file mode 100644
-index 00000000..740ec007
+index 0000000..740ec00
 --- /dev/null
 +++ b/src/frameworks/foundation/ns_ordered_set.rs
 @@ -0,0 +1,214 @@
@@ -1388,7 +2115,7 @@ index 00000000..740ec007
 +
 +};
 diff --git a/src/frameworks/foundation/ns_run_loop.rs b/src/frameworks/foundation/ns_run_loop.rs
-index f473e095..e8a3ecd1 100644
+index f473e09..e8a3ecd 100644
 --- a/src/frameworks/foundation/ns_run_loop.rs
 +++ b/src/frameworks/foundation/ns_run_loop.rs
 @@ -86,6 +86,11 @@ pub const CLASSES: ClassExports = objc_classes! {
@@ -1404,7 +2131,7 @@ index f473e095..e8a3ecd1 100644
  
  - (id) retain { this }
 diff --git a/src/frameworks/foundation/ns_string.rs b/src/frameworks/foundation/ns_string.rs
-index 99906b07..8d5f5f0d 100644
+index 99906b0..b9b93e2 100644
 --- a/src/frameworks/foundation/ns_string.rs
 +++ b/src/frameworks/foundation/ns_string.rs
 @@ -30,7 +30,7 @@ use crate::objc::{
@@ -1532,8 +2259,26 @@ index 99906b07..8d5f5f0d 100644
          NSUTF16LittleEndianStringEncoding => 2,
          _ => unimplemented!()
      };
+@@ -1439,7 +1485,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+     // TODO: avoid copy?
+     let path = to_rust_string(env, path);
+     let Ok(bytes) = env.fs.read(GuestPath::new(&path)) else {
+-        assert!(error.is_null()); // TODO: error handling
++        crate::frameworks::foundation::ns_error::set_error_out(env, error, 260);
+         release(env, this);
+         return nil;
+     };
+@@ -1455,7 +1501,7 @@ pub const CLASSES: ClassExports = objc_classes! {
+                        error:(MutPtr<id>)error { // NSError**
+     let data: id = msg_class![env; NSData dataWithContentsOfURL:url];
+     if data == nil {
+-        assert!(error.is_null()); // TODO: error handling
++        crate::frameworks::foundation::ns_error::set_error_out(env, error, 260);
+         release(env, this);
+         return nil;
+     }
 diff --git a/src/frameworks/foundation/ns_timer.rs b/src/frameworks/foundation/ns_timer.rs
-index 68fc992d..0e738a60 100644
+index 68fc992..0e738a6 100644
 --- a/src/frameworks/foundation/ns_timer.rs
 +++ b/src/frameworks/foundation/ns_timer.rs
 @@ -66,6 +66,18 @@ pub const CLASSES: ClassExports = objc_classes! {
@@ -1570,7 +2315,7 @@ index 68fc992d..0e738a60 100644
  pub(super) fn set_run_loop(env: &mut Environment, timer: id, run_loop: id) {
      let host_object = env.objc.borrow_mut::<NSTimerHostObject>(timer);
 diff --git a/src/frameworks/opengles/eagl.rs b/src/frameworks/opengles/eagl.rs
-index 32a0b5ce..fc85a8e5 100644
+index 32a0b5c..fc85a8e 100644
 --- a/src/frameworks/opengles/eagl.rs
 +++ b/src/frameworks/opengles/eagl.rs
 @@ -67,6 +67,20 @@ pub(super) struct EAGLContextHostObject {
@@ -1820,7 +2565,7 @@ index 32a0b5ce..fc85a8e5 100644
      let viewport = env.window.as_mut().unwrap().viewport();
      let rotation_matrix = env.window.as_mut().unwrap().rotation_matrix();
 diff --git a/src/frameworks/opengles/gles_guest.rs b/src/frameworks/opengles/gles_guest.rs
-index 9c86ac4f..0cc7f8d0 100644
+index 9c86ac4..52eb8a2 100644
 --- a/src/frameworks/opengles/gles_guest.rs
 +++ b/src/frameworks/opengles/gles_guest.rs
 @@ -154,6 +154,7 @@ fn glGetError(env: &mut Environment) -> GLenum {
@@ -1885,8 +2630,225 @@ index 9c86ac4f..0cc7f8d0 100644
      with_ctx_and_mem(env, |gles, _mem| unsafe {
          gles.TexEnvi(target, pname, param)
      })
+@@ -1471,7 +1498,204 @@ unsafe fn restore_fog_state_values(gles: &mut dyn GLES, from_backup: Option<(f32
+     }
+ }
+ 
++
++// PortBridge: GL_OES_vertex_array_object, emulated by saving and restoring the
++// client-array state when the bound VAO changes. Without it, binding a VAO did
++// nothing and the game drew with another object's vertex pointers (garbage or
++// a crash inside the GL driver: ZENONIA 4).
++#[derive(Clone, Copy, Default)]
++struct PbClientArray {
++    enabled: bool,
++    size: GLint,
++    type_: GLint,
++    stride: GLint,
++    buffer: GLint,
++    pointer: usize,
++}
++#[derive(Clone, Default)]
++struct PbVaoState {
++    vertex: PbClientArray,
++    normal: PbClientArray,
++    color: PbClientArray,
++    texcoord: [PbClientArray; 2],
++    element_buffer: GLint,
++}
++#[derive(Default)]
++struct PbVaoRegistry {
++    next_id: GLuint,
++    objects: std::collections::HashMap<GLuint, Option<PbVaoState>>,
++    bound: GLuint,
++}
++static PB_VAOS: std::sync::LazyLock<std::sync::Mutex<PbVaoRegistry>> =
++    std::sync::LazyLock::new(Default::default);
++
++unsafe fn pb_capture_array(
++    gles: &mut dyn GLES,
++    cap: GLenum,
++    size: Option<GLenum>,
++    type_: GLenum,
++    stride: GLenum,
++    buffer: GLenum,
++    pointer: GLenum,
++) -> PbClientArray {
++    let mut a = PbClientArray {
++        enabled: gles.IsEnabled(cap) != 0,
++        size: 3,
++        ..Default::default()
++    };
++    if let Some(size) = size {
++        gles.GetIntegerv(size, &mut a.size);
++    }
++    gles.GetIntegerv(type_, &mut a.type_);
++    gles.GetIntegerv(stride, &mut a.stride);
++    gles.GetIntegerv(buffer, &mut a.buffer);
++    let mut ptr: *const GLvoid = std::ptr::null();
++    gles.GetPointerv(pointer, &mut ptr);
++    a.pointer = ptr as usize;
++    a
++}
++
++unsafe fn pb_capture_state(gles: &mut dyn GLES) -> PbVaoState {
++    let mut state = PbVaoState {
++        vertex: pb_capture_array(
++            gles,
++            gles11::VERTEX_ARRAY,
++            Some(gles11::VERTEX_ARRAY_SIZE),
++            gles11::VERTEX_ARRAY_TYPE,
++            gles11::VERTEX_ARRAY_STRIDE,
++            gles11::VERTEX_ARRAY_BUFFER_BINDING,
++            gles11::VERTEX_ARRAY_POINTER,
++        ),
++        normal: pb_capture_array(
++            gles,
++            gles11::NORMAL_ARRAY,
++            None,
++            gles11::NORMAL_ARRAY_TYPE,
++            gles11::NORMAL_ARRAY_STRIDE,
++            gles11::NORMAL_ARRAY_BUFFER_BINDING,
++            gles11::NORMAL_ARRAY_POINTER,
++        ),
++        color: pb_capture_array(
++            gles,
++            gles11::COLOR_ARRAY,
++            Some(gles11::COLOR_ARRAY_SIZE),
++            gles11::COLOR_ARRAY_TYPE,
++            gles11::COLOR_ARRAY_STRIDE,
++            gles11::COLOR_ARRAY_BUFFER_BINDING,
++            gles11::COLOR_ARRAY_POINTER,
++        ),
++        ..Default::default()
++    };
++    let mut active: GLint = 0;
++    gles.GetIntegerv(gles11::CLIENT_ACTIVE_TEXTURE, &mut active);
++    for unit in 0..2 {
++        gles.ClientActiveTexture(gles11::TEXTURE0 + unit as GLenum);
++        state.texcoord[unit] = pb_capture_array(
++            gles,
++            gles11::TEXTURE_COORD_ARRAY,
++            Some(gles11::TEXTURE_COORD_ARRAY_SIZE),
++            gles11::TEXTURE_COORD_ARRAY_TYPE,
++            gles11::TEXTURE_COORD_ARRAY_STRIDE,
++            gles11::TEXTURE_COORD_ARRAY_BUFFER_BINDING,
++            gles11::TEXTURE_COORD_ARRAY_POINTER,
++        );
++    }
++    gles.ClientActiveTexture(active as GLenum);
++    gles.GetIntegerv(gles11::ELEMENT_ARRAY_BUFFER_BINDING, &mut state.element_buffer);
++    state
++}
++
++unsafe fn pb_apply_array(
++    gles: &mut dyn GLES,
++    cap: GLenum,
++    a: &PbClientArray,
++    set: &mut dyn FnMut(&mut dyn GLES, &PbClientArray),
++) {
++    if a.type_ != 0 {
++        gles.BindBuffer(gles11::ARRAY_BUFFER, a.buffer as GLuint);
++        set(gles, a);
++    }
++    if a.enabled {
++        gles.EnableClientState(cap);
++    } else {
++        gles.DisableClientState(cap);
++    }
++}
++
++unsafe fn pb_apply_state(gles: &mut dyn GLES, state: &PbVaoState) {
++    let mut array_buffer: GLint = 0;
++    gles.GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut array_buffer);
++    pb_apply_array(gles, gles11::VERTEX_ARRAY, &state.vertex, &mut |g, a| {
++        g.VertexPointer(a.size, a.type_ as GLenum, a.stride, a.pointer as *const GLvoid)
++    });
++    pb_apply_array(gles, gles11::NORMAL_ARRAY, &state.normal, &mut |g, a| {
++        g.NormalPointer(a.type_ as GLenum, a.stride, a.pointer as *const GLvoid)
++    });
++    pb_apply_array(gles, gles11::COLOR_ARRAY, &state.color, &mut |g, a| {
++        g.ColorPointer(a.size, a.type_ as GLenum, a.stride, a.pointer as *const GLvoid)
++    });
++    let mut active: GLint = 0;
++    gles.GetIntegerv(gles11::CLIENT_ACTIVE_TEXTURE, &mut active);
++    for unit in 0..2 {
++        gles.ClientActiveTexture(gles11::TEXTURE0 + unit as GLenum);
++        pb_apply_array(gles, gles11::TEXTURE_COORD_ARRAY, &state.texcoord[unit], &mut |g, a| {
++            g.TexCoordPointer(a.size, a.type_ as GLenum, a.stride, a.pointer as *const GLvoid)
++        });
++    }
++    gles.ClientActiveTexture(active as GLenum);
++    gles.BindBuffer(gles11::ARRAY_BUFFER, array_buffer as GLuint);
++    gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, state.element_buffer as GLuint);
++}
++
++fn glGenVertexArraysOES(env: &mut Environment, n: GLsizei, arrays: MutPtr<GLuint>) {
++    let mut reg = PB_VAOS.lock().unwrap();
++    for i in 0..n.max(0) as GuestUSize {
++        reg.next_id += 1;
++        let id = reg.next_id;
++        reg.objects.insert(id, None);
++        env.mem.write(arrays + i, id);
++    }
++}
++
++fn glBindVertexArrayOES(env: &mut Environment, array: GLuint) {
++    with_ctx_and_mem(env, |gles, _mem| unsafe {
++        let mut reg = PB_VAOS.lock().unwrap();
++        if reg.bound == array {
++            return;
++        }
++        let current = pb_capture_state(gles);
++        let old = reg.bound;
++        reg.objects.insert(old, Some(current));
++        // A VAO that was never bound starts with every client array disabled.
++        let next = reg.objects.get(&array).cloned().flatten().unwrap_or_default();
++        pb_apply_state(gles, &next);
++        reg.bound = array;
++    })
++}
++
++fn glDeleteVertexArraysOES(env: &mut Environment, n: GLsizei, arrays: ConstPtr<GLuint>) {
++    let ids: Vec<GLuint> = (0..n.max(0) as GuestUSize).map(|i| env.mem.read(arrays + i)).collect();
++    let bound = PB_VAOS.lock().unwrap().bound;
++    if ids.contains(&bound) && bound != 0 {
++        glBindVertexArrayOES(env, 0);
++    }
++    let mut reg = PB_VAOS.lock().unwrap();
++    for id in ids {
++        if id != 0 {
++            reg.objects.remove(&id);
++        }
++    }
++}
++
++fn glIsVertexArrayOES(_env: &mut Environment, array: GLuint) -> GLboolean {
++    (array != 0 && PB_VAOS.lock().unwrap().objects.contains_key(&array)) as GLboolean
++}
++
+ pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(glGenVertexArraysOES(_, _)),
++    export_c_func!(glBindVertexArrayOES(_)),
++    export_c_func!(glDeleteVertexArraysOES(_, _)),
++    export_c_func!(glIsVertexArrayOES(_)),
+     // Generic state manipulation
+     export_c_func!(glGetError()),
+     export_c_func!(glEnable(_)),
+diff --git a/src/frameworks/uikit.rs b/src/frameworks/uikit.rs
+index c8e6773..6075d94 100644
+--- a/src/frameworks/uikit.rs
++++ b/src/frameworks/uikit.rs
+@@ -61,6 +61,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+         ui_view::ui_control::ui_switch::CLASSES,
+         ui_view::ui_image_view::CLASSES,
+         ui_view::ui_label::CLASSES,
++        ui_view::ui_navigation::CLASSES,
+         ui_view::ui_page_control::CLASSES,
+         ui_view::ui_picker_view::CLASSES,
+         ui_view::ui_scroll_view::CLASSES,
 diff --git a/src/frameworks/uikit/ui_screen.rs b/src/frameworks/uikit/ui_screen.rs
-index 840d763a..d11c51a8 100644
+index 840d763..d11c51a 100644
 --- a/src/frameworks/uikit/ui_screen.rs
 +++ b/src/frameworks/uikit/ui_screen.rs
 @@ -11,6 +11,8 @@ use crate::objc::{id, msg, msg_class, objc_classes, ClassExports, TrivialHostObj
@@ -1948,7 +2910,7 @@ index 840d763a..d11c51a8 100644
  
  };
 diff --git a/src/frameworks/uikit/ui_touch.rs b/src/frameworks/uikit/ui_touch.rs
-index 1461475d..cdb004e0 100644
+index 1461475..cdb004e 100644
 --- a/src/frameworks/uikit/ui_touch.rs
 +++ b/src/frameworks/uikit/ui_touch.rs
 @@ -72,11 +72,13 @@ pub const CLASSES: ClassExports = objc_classes! {
@@ -2011,10 +2973,18 @@ index 1461475d..cdb004e0 100644
                      let f: CGRect = msg![env; view frame];
                      f
 diff --git a/src/frameworks/uikit/ui_view.rs b/src/frameworks/uikit/ui_view.rs
-index b4dc3af0..fd593eeb 100644
+index b4dc3af..2e01a72 100644
 --- a/src/frameworks/uikit/ui_view.rs
 +++ b/src/frameworks/uikit/ui_view.rs
-@@ -72,6 +72,9 @@ pub struct State {
+@@ -12,6 +12,7 @@ pub mod ui_alert_view;
+ pub mod ui_control;
+ pub mod ui_image_view;
+ pub mod ui_label;
++pub mod ui_navigation;
+ pub mod ui_page_control;
+ pub mod ui_picker_view;
+ pub mod ui_scroll_view;
+@@ -72,6 +73,9 @@ pub struct State {
      pub(super) views: Vec<id>,
      pub ui_window: ui_window::State,
      pub animation_block_count: usize,
@@ -2024,7 +2994,7 @@ index b4dc3af0..fd593eeb 100644
  }
  
  pub(super) struct UIViewHostObject {
-@@ -87,6 +90,12 @@ pub(super) struct UIViewHostObject {
+@@ -87,6 +91,12 @@ pub(super) struct UIViewHostObject {
      clears_context_before_drawing: bool,
      user_interaction_enabled: bool,
      multiple_touch_enabled: bool,
@@ -2037,7 +3007,7 @@ index b4dc3af0..fd593eeb 100644
  }
  impl HostObject for UIViewHostObject {}
  impl Default for UIViewHostObject {
-@@ -102,10 +111,102 @@ impl Default for UIViewHostObject {
+@@ -102,10 +112,102 @@ impl Default for UIViewHostObject {
              clears_context_before_drawing: true,
              user_interaction_enabled: true,
              multiple_touch_enabled: false,
@@ -2140,7 +3110,7 @@ index b4dc3af0..fd593eeb 100644
  #[derive(Default)]
  struct UIViewAnimationDelegateHostObject {
      animation_id: id, // NSString*
-@@ -393,6 +494,19 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -393,6 +495,19 @@ pub const CLASSES: ClassExports = objc_classes! {
      () = msg![env; this setTag:tag];
      () = msg![env; this setMultipleTouchEnabled:multi_touch_enabled];
  
@@ -2160,7 +3130,7 @@ index b4dc3af0..fd593eeb 100644
      for i in 0..subview_count {
          let subview: id = msg![env; subviews objectAtIndex:i];
          () = msg![env; this addSubview:subview];
-@@ -448,6 +562,14 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -448,6 +563,14 @@ pub const CLASSES: ClassExports = objc_classes! {
      // nothing.
  }
  
@@ -2175,7 +3145,7 @@ index b4dc3af0..fd593eeb 100644
  - (id)superview {
      env.objc.borrow::<UIViewHostObject>(this).superview
  }
-@@ -499,6 +621,9 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -499,6 +622,9 @@ pub const CLASSES: ClassExports = objc_classes! {
          let this_layer = this_obj.layer;
          () = msg![env; this_layer addSublayer:subview_layer];
      }
@@ -2185,7 +3155,7 @@ index b4dc3af0..fd593eeb 100644
  }
  
  - (())insertSubview:(id)view atIndex:(NSInteger)index {
-@@ -625,6 +750,9 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -625,6 +751,9 @@ pub const CLASSES: ClassExports = objc_classes! {
          clears_context_before_drawing: _,
          user_interaction_enabled: _,
          multiple_touch_enabled: _,
@@ -2195,7 +3165,7 @@ index b4dc3af0..fd593eeb 100644
      } = std::mem::take(env.objc.borrow_mut(this));
  
      release(env, layer);
-@@ -724,7 +852,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -724,7 +853,12 @@ pub const CLASSES: ClassExports = objc_classes! {
  }
  - (())setBounds:(CGRect)bounds {
      let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
@@ -2209,7 +3179,7 @@ index b4dc3af0..fd593eeb 100644
  }
  - (CGPoint)center {
      // FIXME: what happens if [layer anchorPoint] isn't (0.5, 0.5)?
-@@ -739,9 +872,27 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -739,9 +873,27 @@ pub const CLASSES: ClassExports = objc_classes! {
      let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
      msg![env; layer frame]
  }
@@ -2238,7 +3208,7 @@ index b4dc3af0..fd593eeb 100644
  }
  - (CGAffineTransform)transform {
      let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-@@ -893,10 +1044,16 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -893,10 +1045,16 @@ pub const CLASSES: ClassExports = objc_classes! {
  }
  
  - (())setAutoresizingMask:(NSUInteger)mask {
@@ -2258,7 +3228,7 @@ index b4dc3af0..fd593eeb 100644
  
  - (CGSize)sizeThatFits:(CGSize)size {
 diff --git a/src/frameworks/uikit/ui_view/ui_alert_view.rs b/src/frameworks/uikit/ui_view/ui_alert_view.rs
-index 7dc25397..d894dc1f 100644
+index 7dc2539..d894dc1 100644
 --- a/src/frameworks/uikit/ui_view/ui_alert_view.rs
 +++ b/src/frameworks/uikit/ui_view/ui_alert_view.rs
 @@ -6,6 +6,7 @@
@@ -2282,7 +3252,7 @@ index 7dc25397..d894dc1f 100644
      log!("TODO: [(UIAlertView*){:?} show]", this);
  }
 diff --git a/src/frameworks/uikit/ui_view/ui_control/ui_button.rs b/src/frameworks/uikit/ui_view/ui_control/ui_button.rs
-index dec8a968..d1ee381b 100644
+index dec8a96..d1ee381 100644
 --- a/src/frameworks/uikit/ui_view/ui_control/ui_button.rs
 +++ b/src/frameworks/uikit/ui_view/ui_control/ui_button.rs
 @@ -6,7 +6,7 @@
@@ -2356,7 +3326,7 @@ index dec8a968..d1ee381b 100644
  }
  
 diff --git a/src/frameworks/uikit/ui_view/ui_image_view.rs b/src/frameworks/uikit/ui_view/ui_image_view.rs
-index c6fd2939..4b0d07a1 100644
+index c6fd293..4b0d07a 100644
 --- a/src/frameworks/uikit/ui_view/ui_image_view.rs
 +++ b/src/frameworks/uikit/ui_view/ui_image_view.rs
 @@ -8,17 +8,103 @@
@@ -2564,11 +3534,202 @@ index c6fd2939..4b0d07a1 100644
  }
  
  @end
+diff --git a/src/frameworks/uikit/ui_view/ui_navigation.rs b/src/frameworks/uikit/ui_view/ui_navigation.rs
+new file mode 100644
+index 0000000..8fa1b38
+--- /dev/null
++++ b/src/frameworks/uikit/ui_view/ui_navigation.rs
+@@ -0,0 +1,167 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! PortBridge: minimal `UINavigationBar`, `UINavigationItem` and
++//! `UIBarButtonItem`.
++//!
++//! Games built with Interface Builder often ship a navigation bar in a nib
++//! (settings or high-score screens). Without these classes the nib could not
++//! be decoded and the game closed while loading. Only the state is kept: the
++//! bar draws nothing beyond the plain view.
++
++use crate::frameworks::foundation::NSInteger;
++use crate::objc::{id, msg, msg_super, nil, objc_classes, release, retain, ClassExports};
++use crate::todo_objc_setter;
++
++pub const CLASSES: ClassExports = objc_classes! {
++
++(env, this, _cmd);
++
++@implementation UINavigationBar: UIView
++
++- (id)initWithCoder:(id)coder {
++    msg_super![env; this initWithCoder:coder]
++}
++- (id)items {
++    nil
++}
++- (())setItems:(id)items {
++    todo_objc_setter!(this, items);
++}
++- (())setItems:(id)items animated:(bool)_animated {
++    todo_objc_setter!(this, items);
++}
++- (())pushNavigationItem:(id)item animated:(bool)_animated {
++    log_dbg!("[(UINavigationBar*){:?} pushNavigationItem:{:?}] (ignored)", this, item);
++}
++- (id)popNavigationItemAnimated:(bool)_animated {
++    nil
++}
++- (id)topItem {
++    nil
++}
++- (id)backItem {
++    nil
++}
++- (())setDelegate:(id)delegate {
++    todo_objc_setter!(this, delegate);
++}
++- (())setTintColor:(id)color {
++    todo_objc_setter!(this, color);
++}
++- (())setBarStyle:(NSInteger)style {
++    todo_objc_setter!(this, style);
++}
++- (())setTranslucent:(bool)translucent {
++    todo_objc_setter!(this, translucent);
++}
++
++@end
++
++@implementation UINavigationItem: NSObject
++
++- (id)initWithTitle:(id)_title {
++    this
++}
++- (id)initWithCoder:(id)_coder {
++    this
++}
++- (id)title {
++    nil
++}
++- (())setTitle:(id)title {
++    todo_objc_setter!(this, title);
++}
++- (id)titleView {
++    nil
++}
++- (())setTitleView:(id)view {
++    todo_objc_setter!(this, view);
++}
++- (id)leftBarButtonItem {
++    nil
++}
++- (())setLeftBarButtonItem:(id)item {
++    todo_objc_setter!(this, item);
++}
++- (())setLeftBarButtonItem:(id)item animated:(bool)_animated {
++    todo_objc_setter!(this, item);
++}
++- (id)rightBarButtonItem {
++    nil
++}
++- (())setRightBarButtonItem:(id)item {
++    todo_objc_setter!(this, item);
++}
++- (())setRightBarButtonItem:(id)item animated:(bool)_animated {
++    todo_objc_setter!(this, item);
++}
++- (id)backBarButtonItem {
++    nil
++}
++- (())setBackBarButtonItem:(id)item {
++    todo_objc_setter!(this, item);
++}
++- (())setHidesBackButton:(bool)hides {
++    todo_objc_setter!(this, hides);
++}
++- (())setPrompt:(id)prompt {
++    todo_objc_setter!(this, prompt);
++}
++
++@end
++
++@implementation UIBarButtonItem: NSObject
++
++- (id)initWithCoder:(id)_coder {
++    this
++}
++- (id)initWithTitle:(id)_title style:(NSInteger)_style target:(id)_target action:(id)_action {
++    this
++}
++- (id)initWithImage:(id)_image style:(NSInteger)_style target:(id)_target action:(id)_action {
++    this
++}
++- (id)initWithBarButtonSystemItem:(NSInteger)_item target:(id)_target action:(id)_action {
++    this
++}
++- (id)initWithCustomView:(id)view {
++    retain(env, view);
++    release(env, view);
++    this
++}
++- (id)customView {
++    nil
++}
++- (())setEnabled:(bool)enabled {
++    todo_objc_setter!(this, enabled);
++}
++- (bool)isEnabled {
++    true
++}
++- (())setTitle:(id)title {
++    todo_objc_setter!(this, title);
++}
++- (())setTarget:(id)target {
++    todo_objc_setter!(this, target);
++}
++- (())setAction:(id)action {
++    todo_objc_setter!(this, action);
++}
++- (())setStyle:(NSInteger)style {
++    todo_objc_setter!(this, style);
++}
++- (())setTintColor:(id)color {
++    todo_objc_setter!(this, color);
++}
++
++@end
++
++};
++
++#[allow(dead_code)]
++fn _unused(env: &mut crate::Environment, this: id) {
++    let _: id = msg![env; this self];
++}
 diff --git a/src/frameworks/uikit/ui_view/ui_window.rs b/src/frameworks/uikit/ui_view/ui_window.rs
-index 1998df42..93073fa5 100644
+index 1998df4..8c8b301 100644
 --- a/src/frameworks/uikit/ui_view/ui_window.rs
 +++ b/src/frameworks/uikit/ui_view/ui_window.rs
-@@ -64,6 +64,16 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -22,7 +22,7 @@ use crate::frameworks::uikit::ui_device::{
+     UIDeviceOrientationLandscapeLeft, UIDeviceOrientationLandscapeRight,
+     UIDeviceOrientationPortraitUpsideDown,
+ };
+-use crate::objc::{id, msg, msg_class, msg_super, nil, objc_classes, ClassExports};
++use crate::objc::{id, msg, msg_class, msg_super, nil, objc_classes, release, retain, ClassExports};
+ 
+ #[derive(Default)]
+ pub struct State {
+@@ -33,6 +33,8 @@ pub struct State {
+     /// The most recent window which received `makeKeyAndVisible` message.
+     /// Non-retaining!
+     pub key_window: Option<id>,
++    /// PortBridge: `rootViewController` of each window (retained).
++    pub root_view_controllers: std::collections::HashMap<id, id>,
+ }
+ 
+ pub const CLASSES: ClassExports = objc_classes! {
+@@ -64,6 +66,16 @@ pub const CLASSES: ClassExports = objc_classes! {
  // NSCoding implementation
  - (id)initWithCoder:(id)coder {
      let this = msg_super![env; this initWithCoder:coder];
@@ -2585,8 +3746,57 @@ index 1998df42..93073fa5 100644
      // Undocumented: windows seem to be hidden by default on iOS, unlike views.
      // Super call to bypass the overriden setter on this class, which would post
      // a notification.
+@@ -81,6 +93,9 @@ pub const CLASSES: ClassExports = objc_classes! {
+ }
+ 
+ - (())dealloc {
++    if let Some(vc) = env.framework_state.uikit.ui_view.ui_window.root_view_controllers.remove(&this) {
++        release(env, vc);
++    }
+     if let Some(key_window) = env.framework_state.uikit.ui_view.ui_window.key_window {
+         if key_window == this {
+             env.framework_state.uikit.ui_view.ui_window.key_window = None;
+@@ -130,6 +145,38 @@ pub const CLASSES: ClassExports = objc_classes! {
+     () = msg![env; this setHidden:false];
+ }
+ 
++// PortBridge: rootViewController (iOS 4+). Apps built with the iOS 4/5 SDK
++// (and MainWindow nibs that connect the outlet) mount their whole interface
++// through it; without it the window stayed empty.
++- (id)rootViewController {
++    env.framework_state.uikit.ui_view.ui_window.root_view_controllers.get(&this).copied().unwrap_or(nil)
++}
++- (())setRootViewController:(id)vc {
++    let old = env.framework_state.uikit.ui_view.ui_window.root_view_controllers.get(&this).copied();
++    if old == Some(vc) {
++        return;
++    }
++    if let Some(old_vc) = old {
++        let old_view: id = msg![env; old_vc view];
++        if old_view != nil {
++            () = msg![env; old_view removeFromSuperview];
++        }
++        env.framework_state.uikit.ui_view.ui_window.root_view_controllers.remove(&this);
++        release(env, old_vc);
++    }
++    if vc == nil {
++        return;
++    }
++    retain(env, vc);
++    env.framework_state.uikit.ui_view.ui_window.root_view_controllers.insert(this, vc);
++    let view: id = msg![env; vc view];
++    if view != nil {
++        let bounds: CGRect = msg![env; this bounds];
++        () = msg![env; view setFrame:bounds];
++        () = msg![env; this addSubview:view];
++    }
++}
++
+ // We only model the single main screen
+ - (id)screen {
+     msg_class![env; UIScreen mainScreen]
 diff --git a/src/frameworks/uikit/ui_view_controller.rs b/src/frameworks/uikit/ui_view_controller.rs
-index d0a73bc3..a5491482 100644
+index d0a73bc..a549148 100644
 --- a/src/frameworks/uikit/ui_view_controller.rs
 +++ b/src/frameworks/uikit/ui_view_controller.rs
 @@ -150,9 +150,12 @@ pub const CLASSES: ClassExports = objc_classes! {
@@ -2625,7 +3835,7 @@ index d0a73bc3..a5491482 100644
      log!("TODO: [(UIViewController*){:?} dismissModalViewControllerAnimated:{}]", this, animated); // TODO
  }
 diff --git a/src/gles.rs b/src/gles.rs
-index b2228773..c0907603 100644
+index b222877..c090760 100644
 --- a/src/gles.rs
 +++ b/src/gles.rs
 @@ -136,6 +136,16 @@ pub fn create_gles1_ctx_no_parent_stack(
@@ -2653,7 +3863,7 @@ index b2228773..c0907603 100644
 +    gles1_ctx
  }
 diff --git a/src/gles/gles1_native.rs b/src/gles/gles1_native.rs
-index 8b0fd9dd..6edb618b 100644
+index 8b0fd9d..6edb618 100644
 --- a/src/gles/gles1_native.rs
 +++ b/src/gles/gles1_native.rs
 @@ -21,6 +21,46 @@ use crate::window::{GLContext, GLVersion, Window};
@@ -2780,7 +3990,7 @@ index 8b0fd9dd..6edb618b 100644
              target, level, xoffset, yoffset, width, height, format, type_, pixels,
          )
 diff --git a/src/image.rs b/src/image.rs
-index 3afe2c2d..360a3d67 100644
+index 3afe2c2..360a3d6 100644
 --- a/src/image.rs
 +++ b/src/image.rs
 @@ -25,6 +25,9 @@ use touchHLE_stb_image_wrapper::*;
@@ -2840,7 +4050,7 @@ index 3afe2c2d..360a3d67 100644
      /// alpha). Rows are in top-to-bottom order.
      pub fn pixels(&self) -> &[u8] {
 diff --git a/src/lib.rs b/src/lib.rs
-index fcfec3fb..fca7b45a 100644
+index fcfec3f..fca7b45 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -48,6 +48,7 @@ mod mem;
@@ -2884,7 +4094,7 @@ index fcfec3fb..fca7b45a 100644
      }));
      let env = match res {
 diff --git a/src/libc/errno.rs b/src/libc/errno.rs
-index 616ba63a..70d4f701 100644
+index 616ba63..70d4f70 100644
 --- a/src/libc/errno.rs
 +++ b/src/libc/errno.rs
 @@ -33,6 +33,9 @@ pub const EAGAIN: i32 = 35;
@@ -2907,7 +4117,7 @@ index 616ba63a..70d4f701 100644
              EOVERFLOW => "Value too large to be stored in data type",
              _ => unimplemented!("strerror({})", err_num),
 diff --git a/src/libc/netdb.rs b/src/libc/netdb.rs
-index 85e004f8..758f968c 100644
+index 85e004f..758f968 100644
 --- a/src/libc/netdb.rs
 +++ b/src/libc/netdb.rs
 @@ -100,6 +100,16 @@ fn freeaddrinfo(env: &mut Environment, addrinfo: MutPtr<addrinfo>) {
@@ -2969,7 +4179,7 @@ index 85e004f8..758f968c 100644
      log!("TODO: gethostent() => NULL");
      // TODO: set h_errno
 diff --git a/src/libc/posix_io.rs b/src/libc/posix_io.rs
-index d596b19d..85a2e376 100644
+index d596b19..85a2e37 100644
 --- a/src/libc/posix_io.rs
 +++ b/src/libc/posix_io.rs
 @@ -86,6 +86,9 @@ pub const O_EXCL: OpenFlag = 0x800;
@@ -3012,8 +4222,69 @@ index d596b19d..85a2e376 100644
          F_GETFD => {
              let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
              return file.flags;
+diff --git a/src/libc/pthread/thread.rs b/src/libc/pthread/thread.rs
+index 8ef36b4..f8e2c58 100644
+--- a/src/libc/pthread/thread.rs
++++ b/src/libc/pthread/thread.rs
+@@ -177,6 +177,22 @@ fn pthread_attr_setschedparam(
+     );
+     0 // success
+ }
++/// PortBridge: iOS reports priorities 15..47 with 31 as the default.
++fn pthread_attr_getschedparam(
++    env: &mut Environment,
++    attr: ConstPtr<pthread_attr_t>,
++    param: MutPtr<sched_param>,
++) -> i32 {
++    let _ = attr;
++    env.mem.write(param, sched_param { sched_priority: 31 });
++    0 // success
++}
++fn sched_get_priority_min(_env: &mut Environment, _policy: i32) -> i32 {
++    15
++}
++fn sched_get_priority_max(_env: &mut Environment, _policy: i32) -> i32 {
++    47
++}
+ fn pthread_attr_destroy(env: &mut Environment, attr: MutPtr<pthread_attr_t>) -> i32 {
+     check_magic!(env, attr, MAGIC_ATTR);
+     env.mem.write(
+@@ -418,6 +434,9 @@ pub const FUNCTIONS: FunctionExports = &[
+     export_c_func!(pthread_attr_setinheritsched(_, _)),
+     export_c_func!(pthread_attr_setschedpolicy(_, _)),
+     export_c_func!(pthread_attr_setschedparam(_, _)),
++    export_c_func!(pthread_attr_getschedparam(_, _)),
++    export_c_func!(sched_get_priority_min(_)),
++    export_c_func!(sched_get_priority_max(_)),
+     export_c_func!(pthread_attr_destroy(_)),
+     export_c_func!(pthread_create(_, _, _, _)),
+     export_c_func!(pthread_equal(_, _)),
+diff --git a/src/libc/string.rs b/src/libc/string.rs
+index 512c667..c8516ff 100644
+--- a/src/libc/string.rs
++++ b/src/libc/string.rs
+@@ -67,6 +67,11 @@ fn strtok(env: &mut Environment, s: MutPtr<u8>, sep: ConstPtr<u8>) -> MutPtr<u8>
+ fn bzero(env: &mut Environment, dest: MutVoidPtr, count: GuestUSize) {
+     memset(env, dest, 0, count);
+ }
++/// PortBridge: BSD `bcopy(src, dst, len)` (overlap-safe, arguments swapped
++/// relative to memmove). Missing, it silently copied nothing in lenient mode.
++fn bcopy(env: &mut Environment, src: ConstVoidPtr, dest: MutVoidPtr, count: GuestUSize) {
++    memmove(env, dest, src, count);
++}
+ fn memset(env: &mut Environment, dest: MutVoidPtr, ch: i32, count: GuestUSize) -> MutVoidPtr {
+     GenericChar::<u8>::memset(env, dest.cast(), ch as u8, count, GuestUSize::MAX).cast()
+ }
+@@ -316,6 +321,7 @@ fn strlcpy(
+ pub const FUNCTIONS: FunctionExports = &[
+     export_c_func!(strtok(_, _)),
+     export_c_func!(bzero(_, _)),
++    export_c_func!(bcopy(_, _, _)),
+     // Functions shared with wchar.rs
+     export_c_func!(memset(_, _, _)),
+     export_c_func!(__memset_chk(_, _, _, _)),
 diff --git a/src/libc/sys/socket.rs b/src/libc/sys/socket.rs
-index ae6492bc..4633e8a7 100644
+index ae6492b..e68cbcf 100644
 --- a/src/libc/sys/socket.rs
 +++ b/src/libc/sys/socket.rs
 @@ -22,7 +22,9 @@
@@ -3047,7 +4318,22 @@ index ae6492bc..4633e8a7 100644
      // We set host socket as non-blocking in order to have
      // more control of how and when it's used
      host_stream.set_nonblocking(true).unwrap();
-@@ -938,7 +951,21 @@ fn send(
+@@ -837,6 +850,14 @@ fn recvfrom(
+         address_len
+     );
+ 
++    let offline = match State::get(env).sockets.get(&socket) {
++        None => true,
++        Some(host_object) => host_object.type_ == SOCK_STREAM && host_object.tcp_stream.is_none(),
++    };
++    if offline && crate::objc::is_lenient() {
++        log_once!("PortBridge: recv() on an offline socket: reporting the connection closed (0)");
++        return 0;
++    }
+     if !State::get(env).sockets.contains_key(&socket) {
+         set_errno(env, EBADF);
+         log!(
+@@ -938,7 +959,34 @@ fn send(
      // TODO: handle errno properly
      set_errno(env, 0);
  
@@ -3056,6 +4342,19 @@ index ae6492bc..4633e8a7 100644
 +    // is off) or never-connected socket: report the error like iOS does,
 +    // instead of crashing (lenient mode returned 0 bytes and apps retried
 +    // forever, writing millions of log lines).
++    // PortBridge (lenient): with no connection (network off or server gone),
++    // the socket behaves like an offline server: data is accepted and
++    // discarded and recv() reports the connection closed. Many games loop
++    // `remaining -= send(...)` without checking for -1 (ZENONIA 2's
++    // -[AbstractSocket flushData:size:]), which spun forever on an error.
++    let offline = match State::get(env).sockets.get(&socket) {
++        None => true,
++        Some(host_object) => host_object.type_ == SOCK_STREAM && host_object.tcp_stream.is_none(),
++    };
++    if offline && crate::objc::is_lenient() {
++        log_once!("PortBridge: send() on an offline socket: data discarded, reporting success");
++        return length.try_into().unwrap();
++    }
 +    let Some(host_object) = State::get(env).sockets.get(&socket) else {
 +        log_once!("Warning: send() on an unknown socket, returning -1 (EBADF)");
 +        set_errno(env, EBADF);
@@ -3070,25 +4369,97 @@ index ae6492bc..4633e8a7 100644
      assert!(type_ == SOCK_STREAM);
  
      assert_eq!(flags, 0); // TODO
+diff --git a/src/libc/sysctl.rs b/src/libc/sysctl.rs
+index 56fd12a..5b548ad 100644
+--- a/src/libc/sysctl.rs
++++ b/src/libc/sysctl.rs
+@@ -33,9 +33,14 @@ const KERN_PROC_ALL: i32 = 0;
+ const HW_MACHINE: i32 = 1;
+ const HW_MODEL: i32 = 2;
+ const HW_NCPU: i32 = 3;
++const HW_BYTEORDER: i32 = 4;
+ const HW_PHYSMEM: i32 = 5;
+ const HW_USERMEM: i32 = 6;
+ const HW_PAGESIZE: i32 = 7;
++const HW_EPOCH: i32 = 10;
++const HW_FLOATINGPT: i32 = 11;
++const HW_MACHINE_ARCH: i32 = 12;
++const HW_VECTORUNIT: i32 = 13;
+ const HW_BUS_FREQ: i32 = 14;
+ const HW_CPU_FREQ: i32 = 15;
+ const HW_MEMSIZE: i32 = 24;
+@@ -52,11 +57,17 @@ enum SysCtlNamePath {
+ // Clippy complains about the type.
+ // Below values corresponds to the original iPhone.
+ // Reference https://www.mail-archive.com/misc@openbsd.org/msg80988.html
+-static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 18] = [
++static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 23] = [
+     // Generic CPU, I/O
+     (SysCtlNamePath::Length2(CTL_HW, HW_MACHINE), "hw.machine", SysInfoType::String(b"iPhone1,1")),
+     (SysCtlNamePath::Length2(CTL_HW, HW_MODEL), "hw.model", SysInfoType::String(b"M68AP")),
+     (SysCtlNamePath::Length2(CTL_HW, HW_NCPU), "hw.ncpu", SysInfoType::Int32(1)),
++    // PortBridge: queried by GTA Chinatown Wars and others during device detection
++    (SysCtlNamePath::Length2(CTL_HW, HW_BYTEORDER), "hw.byteorder", SysInfoType::Int32(1234)),
++    (SysCtlNamePath::Length2(CTL_HW, HW_EPOCH), "hw.epoch", SysInfoType::Int32(0)),
++    (SysCtlNamePath::Length2(CTL_HW, HW_FLOATINGPT), "hw.floatingpoint", SysInfoType::Int32(1)),
++    (SysCtlNamePath::Length2(CTL_HW, HW_MACHINE_ARCH), "hw.machine_arch", SysInfoType::String(b"arm")),
++    (SysCtlNamePath::Length2(CTL_HW, HW_VECTORUNIT), "hw.vectorunit", SysInfoType::Int32(0)),
+     (SysCtlNamePath::Undefined, "hw.cputype", SysInfoType::Int32(12)),
+     (SysCtlNamePath::Undefined, "hw.cpusubtype", SysInfoType::Int32(6)),
+     (SysCtlNamePath::Length2(CTL_HW, HW_CPU_FREQ), "hw.cpufrequency", SysInfoType::Int64(412000000)),
+diff --git a/src/mach_o.rs b/src/mach_o.rs
+index 767219a..3ee63de 100644
+--- a/src/mach_o.rs
++++ b/src/mach_o.rs
+@@ -368,6 +368,10 @@ impl MachO {
+                             true
+                         }
+                         "__DATA" => true,
++                        // PortBridge: old toolchains (iPhone OS 2/3 era, e.g.
++                        // Guitar Hero) emit a stack segment for LC_UNIXTHREAD.
++                        // touchHLE sets up its own stack, so it is not mapped.
++                        "__UNIXSTACK" if filesize == 0 => false,
+                         _ => {
+                             log!("Warning: Unexpected segment name: {}", segname);
+                             true
+@@ -540,9 +544,11 @@ impl MachO {
+                 }
+                 // Old-style entry point PC command
+                 LoadCommand::UnixThread { state, .. } => {
++                    // PortBridge: the stack pointer may be set (it points at
++                    // the __UNIXSTACK segment); touchHLE uses its own stack.
+                     let ThreadState::Arm {
+                         __r: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+-                        __sp: 0,
++                        __sp: _,
+                         __lr: 0,
+                         __pc: pc,
+                         __cpsr: 0,
 diff --git a/src/objc.rs b/src/objc.rs
-index 065cd620..0d7dbb4a 100644
+index 065cd62..9e4ee9f 100644
 --- a/src/objc.rs
 +++ b/src/objc.rs
-@@ -27,6 +27,7 @@ mod classes;
+@@ -27,6 +27,8 @@ mod classes;
  mod messages;
  mod methods;
  mod objects;
 +mod portbridge_compat;
++mod portbridge_exceptions;
  mod properties;
  mod selectors;
  mod synchronization;
-@@ -40,16 +41,18 @@ pub use methods::{HostIMP, IMP};
+@@ -40,16 +42,23 @@ pub use methods::{HostIMP, IMP};
  pub use objects::{
      id, impl_HostObject_with_superclass, nil, AnyHostObject, HostObject, TrivialHostObject,
  };
 +pub use portbridge_compat::{
 +    call_block_void, install_panic_hook_filter, is_lenient, run_guarded, set_lenient, trace_once,
 +    warn_once, UNIMPLEMENTED_FUNCTION,
++};
++pub use portbridge_exceptions::{
++    boundary_after_error as exception_boundary_after_error,
++    boundary_enter as exception_boundary_enter, boundary_exit as exception_boundary_exit,
++    BoundaryOutcome as ExceptionBoundaryOutcome, ObjcUnwind,
 +};
  pub use properties::todo_objc_setter;
  pub use selectors::{selector, SEL};
@@ -3104,20 +4475,20 @@ index 065cd620..0d7dbb4a 100644
  use messages::{objc_msgSendSuper2, objc_msgSend_stret, MsgSendSignature, MsgSendSuperSignature};
  use methods::method_list_t;
  use objects::{objc_object, object_getClass, HostObjectEntry};
-@@ -106,9 +109,9 @@ impl ObjC {
+@@ -106,9 +115,9 @@ impl ObjC {
  pub const DYLIB: HostDylib = HostDylib {
      path: "/usr/lib/libobjc.A.dylib",
      aliases: &["/usr/lib/libobjc.dylib"],
 -    class_exports: &[],
 -    constant_exports: &[CONSTANTS],
 -    function_exports: &[FUNCTIONS],
-+    class_exports: &[portbridge_compat::CLASSES],
++    class_exports: &[portbridge_compat::CLASSES, portbridge_exceptions::CLASSES],
 +    constant_exports: &[CONSTANTS, portbridge_compat::CONSTANTS],
-+    function_exports: &[FUNCTIONS, portbridge_compat::FUNCTIONS],
++    function_exports: &[FUNCTIONS, portbridge_compat::FUNCTIONS, portbridge_exceptions::FUNCTIONS],
  };
  
  const CONSTANTS: ConstantExports = &[
-@@ -119,21 +122,6 @@ const CONSTANTS: ConstantExports = &[
+@@ -119,21 +128,6 @@ const CONSTANTS: ConstantExports = &[
      ("__objc_empty_cache", HostConstant::NullPtr),
  ];
  
@@ -3139,14 +4510,14 @@ index 065cd620..0d7dbb4a 100644
  const FUNCTIONS: FunctionExports = &[
      export_c_func!(class_getInstanceSize(_)),
      export_c_func!(class_getSuperclass(_)),
-@@ -151,5 +139,4 @@ const FUNCTIONS: FunctionExports = &[
+@@ -151,5 +145,4 @@ const FUNCTIONS: FunctionExports = &[
      export_c_func!(objc_sync_exit(_)),
      export_c_func!(object_getClass(_)),
      export_c_func!(sel_registerName(_)),
 -    export_c_func!(_Block_object_dispose(_, _)),
  ];
 diff --git a/src/objc/messages.rs b/src/objc/messages.rs
-index 03a6f995..f09f02e1 100644
+index 03a6f99..f09f02e 100644
 --- a/src/objc/messages.rs
 +++ b/src/objc/messages.rs
 @@ -35,7 +35,11 @@ pub(super) struct ThreadInitializer {
@@ -3239,10 +4610,10 @@ index 03a6f995..f09f02e1 100644
  pub(crate) fn objc_msgSend(env: &mut Environment, receiver: id, selector: SEL) {
 diff --git a/src/objc/portbridge_compat.rs b/src/objc/portbridge_compat.rs
 new file mode 100644
-index 00000000..bfb8d2cf
+index 0000000..88142e3
 --- /dev/null
 +++ b/src/objc/portbridge_compat.rs
-@@ -0,0 +1,774 @@
+@@ -0,0 +1,825 @@
 +/*
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -3318,6 +4689,10 @@ index 00000000..bfb8d2cf
 +    std::panic::set_hook(Box::new(move |info| {
 +        if GUARD_DEPTH.with(|d| d.get()) == 0 {
 +            previous(info);
++            return;
++        }
++        // An Objective-C exception travelling to its @catch: not an error.
++        if info.payload().downcast_ref::<super::ObjcUnwind>().is_some() {
 +            return;
 +        }
 +        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
@@ -3949,7 +5324,54 @@ index 00000000..bfb8d2cf
 +    }
 +}
 +
++/// PortBridge: `object_getClassName` (the C string lives as long as the app).
++fn object_getClassName(env: &mut Environment, obj: id) -> ConstPtr<u8> {
++    static NAMES: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
++    let name = if obj == nil {
++        "nil".to_string()
++    } else {
++        let class: Class = msg![env; obj class];
++        env.objc.get_class_name(class).to_string()
++    };
++    if let Some(&addr) = NAMES.lock().unwrap().get(&name) {
++        return Ptr::from_bits(addr);
++    }
++    let ptr = env.mem.alloc_and_write_cstr(name.as_bytes());
++    NAMES.lock().unwrap().insert(name, ptr.to_bits());
++    ptr.cast_const()
++}
++/// PortBridge: `sel_getUid` is the same as `sel_registerName`.
++fn sel_getUid(env: &mut Environment, name: ConstPtr<u8>) -> SEL {
++    let name = env.mem.cstr_at_utf8(name).unwrap().to_string();
++    if let Some(existing) = env.objc.lookup_selector(&name) {
++        return existing;
++    }
++    env.objc.register_host_selector(name, &mut env.mem)
++}
++/// PortBridge: like CFStringCreateWithCharacters (the buffer is copied, so
++/// the deallocator is not needed).
++fn CFStringCreateWithCharactersNoCopy(
++    env: &mut Environment,
++    _allocator: ConstVoidPtr,
++    chars: ConstPtr<u16>,
++    num_chars: i32,
++    _contents_deallocator: ConstVoidPtr,
++) -> id {
++    let len: NSUInteger = num_chars.max(0) as NSUInteger;
++    let new: id = msg_class![env; NSString alloc];
++    msg![env; new initWithCharacters:chars length:len]
++}
++/// PortBridge: pthread_cancel is accepted and ignored (threads are not
++/// cancellable in touchHLE).
++fn pthread_cancel(_env: &mut Environment, _thread: ConstVoidPtr) -> i32 {
++    0
++}
++
 +pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(object_getClassName(_)),
++    export_c_func!(sel_getUid(_)),
++    export_c_func!(CFStringCreateWithCharactersNoCopy(_, _, _, _)),
++    export_c_func!(pthread_cancel(_)),
 +    export_c_func!(__divmodsi4(_, _, _)),
 +    export_c_func!(__udivmodsi4(_, _, _)),
 +    export_c_func!(__stack_chk_fail()),
@@ -4017,8 +5439,625 @@ index 00000000..bfb8d2cf
 +        HostConstant::Custom(|env| block_class_constant(env, "__NSGlobalBlock__")),
 +    ),
 +];
+diff --git a/src/objc/portbridge_exceptions.rs b/src/objc/portbridge_exceptions.rs
+new file mode 100644
+index 0000000..d6b61c5
+--- /dev/null
++++ b/src/objc/portbridge_exceptions.rs
+@@ -0,0 +1,611 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! PortBridge: Objective-C exceptions (`@throw`, `@try`/`@catch`/`@finally`)
++//! for 32-bit ARM iPhone OS binaries.
++//!
++//! These binaries use SjLj ("setjmp/longjmp") unwinding: every function with a
++//! `@try` (or with cleanups that must run during unwinding) registers an
++//! `_Unwind_FunctionContext` on entry and stores, before each call that may
++//! throw, the index of that call in its call-site table. Throwing walks the
++//! chain of registered contexts, reads each function's LSDA
++//! (`__gcc_except_tab`) to find a matching `@catch` (or a cleanup), stores the
++//! exception and the selector in the context and jumps to the function's
++//! dispatch block (`__builtin_longjmp` on the context's jump buffer).
++//!
++//! Many games use exceptions for ordinary error handling (network, files):
++//! ZENONIA 2 leaves its socket read/write loops only through
++//! `+[NSException raise:format:]`. Without this, the raise was ignored and the
++//! game spun forever.
++//!
++//! Uncaught exceptions keep the previous lenient behaviour: they are logged and
++//! the `raise` returns, instead of terminating the app.
++
++use super::{
++    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
++    NSZonePtr,
++};
++use crate::abi::{DotDotDot, GuestFunction};
++use crate::dyld::{export_c_func, FunctionExports};
++use crate::frameworks::foundation::ns_string;
++use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, MutVoidPtr};
++use crate::Environment;
++use std::collections::{HashMap, HashSet};
++use std::sync::{LazyLock, Mutex};
++
++// _Unwind_FunctionContext layout (32-bit ARM, SjLj)
++const FC_PREV: u32 = 0;
++const FC_CALL_SITE: u32 = 4;
++const FC_DATA: u32 = 8; // resumeParameters[4]: [0] exception, [1] selector
++const FC_PERSONALITY: u32 = 24;
++const FC_LSDA: u32 = 28;
++const FC_JBUF: u32 = 32; // __builtin_setjmp buffer: [0] fp, [1] resume address, [2] sp
++
++// Exception object: [0] the Objective-C object, [8..] _Unwind_Exception header.
++// The header address is what the landing pads receive and pass to
++// objc_begin_catch().
++const EXC_HEADER_OFFSET: u32 = 8;
++const EXC_SIZE: u32 = 8 + 32;
++
++#[derive(Default)]
++struct State {
++    /// Top of the registered function-context chain, per guest thread.
++    top: HashMap<usize, u32>,
++    /// Exception headers created by objc_exception_throw.
++    headers: HashSet<u32>,
++    /// Exceptions currently being handled (for objc_exception_rethrow).
++    caught: HashMap<usize, Vec<u32>>,
++}
++
++static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
++
++fn rd32(env: &Environment, addr: u32) -> u32 {
++    env.mem.read(ConstPtr::<u32>::from_bits(addr))
++}
++fn rd_id(env: &Environment, addr: u32) -> id {
++    env.mem.read(ConstPtr::<id>::from_bits(addr))
++}
++fn wr32(env: &mut Environment, addr: u32, value: u32) {
++    env.mem.write(MutPtr::<u32>::from_bits(addr), value)
++}
++
++
++/// Panic payload used to carry an Objective-C exception across host frames
++/// (guest → host function → guest → `@throw`). Each guarded host-call boundary
++/// checks whether the `@catch` lives in the guest segment that called it.
++pub struct ObjcUnwind;
++
++struct PendingJump {
++    thread: usize,
++    segment: Option<u32>,
++    fp: u32,
++    sp: u32,
++    resume: u32,
++}
++
++static PENDING: LazyLock<Mutex<Option<PendingJump>>> = LazyLock::new(Default::default);
++static BOUNDARIES: LazyLock<Mutex<Vec<(usize, Option<u32>)>>> = LazyLock::new(Default::default);
++
++pub enum BoundaryOutcome {
++    /// The failure was not an Objective-C exception unwind.
++    NotOurs,
++    /// The exception lands in this boundary's guest segment: registers updated.
++    Applied,
++    /// The handler is further out: the unwind must continue.
++    Propagate,
++}
++
++/// Called (lenient mode) before a guest→host call: records the guest segment
++/// of the caller (identified like `longjmp` does, by the outermost return
++/// address before a host frame).
++pub fn boundary_enter(env: &Environment) -> Option<u32> {
++    let regs = env.cpu.regs();
++    let segment =
++        env.portbridge_segment_id(regs[crate::cpu::Cpu::LR], regs[crate::abi::FRAME_POINTER]);
++    BOUNDARIES.lock().unwrap().push((env.current_thread, segment));
++    segment
++}
++
++pub fn boundary_exit() {
++    BOUNDARIES.lock().unwrap().pop();
++}
++
++/// Called after a guarded host call failed. `saved_regs`/`saved_cpsr` are the
++/// guest state at the start of that call.
++pub fn boundary_after_error(
++    env: &mut Environment,
++    segment: Option<u32>,
++    saved_regs: &[u32; 16],
++    saved_cpsr: u32,
++) -> BoundaryOutcome {
++    let mut pending = PENDING.lock().unwrap();
++    let Some(jump) = pending.as_ref() else {
++        return BoundaryOutcome::NotOurs;
++    };
++    if jump.thread != env.current_thread || jump.segment != segment {
++        return BoundaryOutcome::Propagate;
++    }
++    let jump = pending.take().unwrap();
++    drop(pending);
++    env.cpu.regs_mut().copy_from_slice(saved_regs);
++    env.cpu.set_cpsr(saved_cpsr);
++    let regs = env.cpu.regs_mut();
++    regs[0] = 1;
++    regs[crate::abi::FRAME_POINTER] = jump.fp;
++    regs[crate::cpu::Cpu::SP] = jump.sp;
++    regs[crate::cpu::Cpu::LR] = jump.resume;
++    env.cpu.branch(GuestFunction::from_addr_with_thumb_bit(jump.resume));
++    BoundaryOutcome::Applied
++}
++
++fn _Unwind_SjLj_Register(env: &mut Environment, fc: MutVoidPtr) {
++    let thread = env.current_thread;
++    let prev = STATE.lock().unwrap().top.get(&thread).copied().unwrap_or(0);
++    env.mem.write((fc + FC_PREV).cast::<u32>(), prev);
++    STATE.lock().unwrap().top.insert(thread, fc.to_bits());
++}
++
++fn _Unwind_SjLj_Unregister(env: &mut Environment, fc: MutVoidPtr) {
++    let thread = env.current_thread;
++    let prev: u32 = env.mem.read((fc + FC_PREV).cast());
++    STATE.lock().unwrap().top.insert(thread, prev);
++}
++
++/// Never called by touchHLE's unwinder (it scans the LSDA itself); it only has
++/// to exist so the guest can store its address in function contexts.
++fn __objc_personality_v0(
++    _env: &mut Environment,
++    _version: i32,
++    _actions: i32,
++    _exception_class_lo: u32,
++    _exception_class_hi: u32,
++    _exception: ConstVoidPtr,
++    _context: ConstVoidPtr,
++) -> i32 {
++    8 // _URC_CONTINUE_UNWIND
++}
++
++fn objc_exception_throw(env: &mut Environment, exception: id) {
++    let block: MutVoidPtr = env.mem.calloc(EXC_SIZE);
++    env.mem.write(block.cast::<id>(), exception);
++    retain(env, exception);
++    let header = block.to_bits() + EXC_HEADER_OFFSET;
++    // exception_class = "CLNGOBJC"
++    env.mem.write(MutPtr::<u64>::from_bits(header), u64::from_be_bytes(*b"CLNGOBJC"));
++    STATE.lock().unwrap().headers.insert(header);
++    let from = current_top(env);
++    raise(env, header, from);
++}
++
++fn objc_exception_rethrow(env: &mut Environment) {
++    let thread = env.current_thread;
++    let header = STATE.lock().unwrap().caught.get(&thread).and_then(|v| v.last().copied());
++    let Some(header) = header else {
++        log!("PortBridge: objc_exception_rethrow() with no exception being handled; ignored");
++        return;
++    };
++    let from = current_top(env);
++    raise(env, header, from);
++}
++
++fn _Unwind_SjLj_Resume(env: &mut Environment, header: ConstVoidPtr) {
++    // The frame on top just ran its cleanup and is done: continue below it.
++    let top = current_top(env);
++    let from = if top == 0 {
++        0
++    } else {
++        rd32(env, top + FC_PREV)
++    };
++    raise(env, header.to_bits(), from);
++}
++
++fn objc_begin_catch(env: &mut Environment, header: ConstVoidPtr) -> id {
++    let header = header.to_bits();
++    if !STATE.lock().unwrap().headers.contains(&header) {
++        log!("PortBridge: objc_begin_catch({:#x}) for a foreign exception", header);
++        return nil;
++    }
++    let thread = env.current_thread;
++    STATE.lock().unwrap().caught.entry(thread).or_default().push(header);
++    rd_id(env, header - EXC_HEADER_OFFSET)
++}
++
++fn objc_end_catch(env: &mut Environment) {
++    let thread = env.current_thread;
++    STATE.lock().unwrap().caught.entry(thread).or_default().pop();
++}
++
++fn current_top(env: &Environment) -> u32 {
++    STATE.lock().unwrap().top.get(&env.current_thread).copied().unwrap_or(0)
++}
++
++enum FrameAction {
++    None,
++    Cleanup { landing: u32 },
++    Catch { landing: u32, selector: i32 },
++}
++
++/// Searches the chain from `from` for a handler and transfers control to the
++/// first frame that has something to run (a cleanup or the handler). Returns
++/// (letting the raise return to its caller) only if no handler exists or the
++/// jump would cross host frames.
++fn raise(env: &mut Environment, header: u32, from: u32) {
++    let exception: id = rd_id(env, header - EXC_HEADER_OFFSET);
++
++    // Phase 1: search
++    let mut first_cleanup: Option<(u32, u32)> = None;
++    let mut handler: Option<(u32, u32, i32)> = None;
++    let mut fc = from;
++    let mut guard = 0;
++    while fc != 0 && guard < 10_000 {
++        guard += 1;
++        match scan_frame(env, fc, exception) {
++            FrameAction::Catch { landing, selector } => {
++                handler = Some((fc, landing, selector));
++                break;
++            }
++            FrameAction::Cleanup { landing } => {
++                first_cleanup.get_or_insert((fc, landing));
++            }
++            FrameAction::None => (),
++        }
++        fc = rd32(env, fc + FC_PREV);
++    }
++
++    let Some((handler_fc, handler_landing, selector)) = handler else {
++        log_uncaught(env, exception);
++        return;
++    };
++
++    // Phase 2: cleanups above the handler run first; each one resumes with
++    // _Unwind_SjLj_Resume, which comes back here.
++    let (target_fc, landing, selector) = match first_cleanup {
++        Some((fc, landing)) => (fc, landing, 0),
++        None => (handler_fc, handler_landing, selector),
++    };
++
++    let jbuf = target_fc + FC_JBUF;
++    let fp = rd32(env, jbuf);
++    let resume = rd32(env, jbuf + 4);
++    let sp = rd32(env, jbuf + 8);
++
++    let regs = env.cpu.regs();
++    let (cur_lr, cur_fp) = (regs[crate::cpu::Cpu::LR], regs[crate::abi::FRAME_POINTER]);
++    let cur_segment = env.portbridge_segment_id(cur_lr, cur_fp);
++    let target_segment = env.portbridge_segment_id(resume, fp);
++    let across_host = cur_segment != target_segment;
++    if across_host {
++        let reachable = BOUNDARIES
++            .lock()
++            .unwrap()
++            .iter()
++            .any(|&(thread, segment)| thread == env.current_thread && segment == target_segment);
++        if !reachable {
++            let boundaries: Vec<String> = BOUNDARIES
++                .lock()
++                .unwrap()
++                .iter()
++                .map(|(t, s)| format!("{t}:{s:x?}"))
++                .collect();
++            log!(
++                "PortBridge: Objective-C exception handler not reachable across host frames; not unwinding (lenient). {} | throw segment {:x?} | handler fc {:#x} segment {:x?} | boundaries {:?}",
++                describe(env, exception),
++                cur_segment,
++                target_fc,
++                target_segment,
++                boundaries
++            );
++            return;
++        }
++    }
++
++    log!(
++        "PortBridge: Objective-C exception {} → {} at frame {:#x}",
++        describe(env, exception),
++        if selector == 0 { "cleanup" } else { "@catch" },
++        target_fc
++    );
++
++    wr32(env, target_fc + FC_DATA, header);
++    wr32(env, target_fc + FC_DATA + 4, selector as u32);
++    wr32(env, target_fc + FC_CALL_SITE, landing);
++    STATE.lock().unwrap().top.insert(env.current_thread, target_fc);
++
++    if across_host {
++        *PENDING.lock().unwrap() = Some(PendingJump {
++            thread: env.current_thread,
++            segment: target_segment,
++            fp,
++            sp,
++            resume,
++        });
++        std::panic::panic_any(ObjcUnwind);
++    }
++
++    // __builtin_longjmp: restore fp and sp, jump to the dispatch block.
++    let regs = env.cpu.regs_mut();
++    regs[0] = 1;
++    regs[crate::abi::FRAME_POINTER] = fp;
++    regs[crate::cpu::Cpu::SP] = sp;
++    regs[crate::cpu::Cpu::LR] = resume;
++    env.cpu.branch(GuestFunction::from_addr_with_thumb_bit(resume));
++}
++
++fn describe(env: &mut Environment, exception: id) -> String {
++    if exception == nil {
++        return "nil".to_string();
++    }
++    let reason: id = msg![env; exception reason];
++    let name: id = msg![env; exception name];
++    let name = if name == nil { "?".to_string() } else { ns_string::to_rust_string(env, name).to_string() };
++    let reason = if reason == nil { String::new() } else { ns_string::to_rust_string(env, reason).to_string() };
++    format!("{name}: {reason}")
++}
++
++fn log_uncaught(env: &mut Environment, exception: id) {
++    log!(
++        "PortBridge (lenient): uncaught Objective-C exception ({}); the raise returns instead of terminating",
++        describe(env, exception)
++    );
++}
++
++fn read_u8(env: &Environment, pos: &mut u32) -> u8 {
++    let b: u8 = env.mem.read(ConstPtr::<u8>::from_bits(*pos));
++    *pos += 1;
++    b
++}
++
++fn read_uleb(env: &Environment, pos: &mut u32) -> u32 {
++    let (mut result, mut shift) = (0u32, 0u32);
++    loop {
++        let b = read_u8(env, pos);
++        if shift < 32 {
++            result |= ((b & 0x7f) as u32) << shift;
++        }
++        shift += 7;
++        if b & 0x80 == 0 {
++            return result;
++        }
++    }
++}
++
++fn read_sleb(env: &Environment, pos: &mut u32) -> i32 {
++    let (mut result, mut shift) = (0i32, 0u32);
++    let mut b;
++    loop {
++        b = read_u8(env, pos);
++        if shift < 32 {
++            result |= ((b & 0x7f) as i32) << shift;
++        }
++        shift += 7;
++        if b & 0x80 == 0 {
++            break;
++        }
++    }
++    if shift < 32 && (b & 0x40) != 0 {
++        result |= -1i32 << shift;
++    }
++    result
++}
++
++/// Reads a DWARF EH pointer with `encoding` at `pos`.
++fn read_encoded(env: &Environment, pos: &mut u32, encoding: u8) -> u32 {
++    let start = *pos;
++    let value: u32 = match encoding & 0x0f {
++        0x00 | 0x03 | 0x0b => {
++            let v = rd32(env, *pos);
++            *pos += 4;
++            v
++        }
++        0x02 | 0x0a => {
++            let v: u16 = env.mem.read(ConstPtr::<u16>::from_bits(*pos));
++            *pos += 2;
++            if encoding & 0x0f == 0x0a {
++                v as i16 as i32 as u32
++            } else {
++                v as u32
++            }
++        }
++        0x01 => read_uleb(env, pos),
++        0x09 => read_sleb(env, pos) as u32,
++        _ => {
++            let v = rd32(env, *pos);
++            *pos += 4;
++            v
++        }
++    };
++    let mut value = value;
++    if value != 0 && encoding & 0x70 == 0x10 {
++        value = value.wrapping_add(start);
++    }
++    if value != 0 && encoding & 0x80 != 0 {
++        value = rd32(env, value);
++    }
++    value
++}
++
++fn encoded_size(encoding: u8) -> u32 {
++    match encoding & 0x0f {
++        0x02 | 0x0a => 2,
++        0x04 | 0x0c => 8,
++        _ => 4,
++    }
++}
++
++fn scan_frame(env: &mut Environment, fc: u32, exception: id) -> FrameAction {
++    let call_site = rd32(env, fc + FC_CALL_SITE);
++    if call_site == 0 || call_site == u32::MAX {
++        return FrameAction::None;
++    }
++    let lsda = rd32(env, fc + FC_LSDA);
++    if lsda == 0 {
++        return FrameAction::None;
++    }
++    let personality = rd32(env, fc + FC_PERSONALITY);
++    let objc_personality = env
++        .dyld
++        .linked_host_function_addr("___objc_personality_v0")
++        .is_some_and(|addr| addr & !1 == personality & !1);
++
++    let mut pos = lsda;
++    let lp_start_encoding = read_u8(env, &mut pos);
++    if lp_start_encoding != 0xff {
++        read_encoded(env, &mut pos, lp_start_encoding);
++    }
++    let ttype_encoding = read_u8(env, &mut pos);
++    let mut class_info = 0;
++    if ttype_encoding != 0xff {
++        let offset = read_uleb(env, &mut pos);
++        class_info = pos + offset;
++    }
++    let _call_site_encoding = read_u8(env, &mut pos);
++    let table_len = read_uleb(env, &mut pos);
++    let table_end = pos + table_len;
++    let action_table = table_end;
++
++    let mut index = call_site;
++    while pos < table_end {
++        let landing = read_uleb(env, &mut pos);
++        let action = read_uleb(env, &mut pos);
++        index -= 1;
++        if index != 0 {
++            continue;
++        }
++        if action == 0 {
++            return FrameAction::Cleanup { landing };
++        }
++        let mut record = action_table + action - 1;
++        let mut saw_cleanup = false;
++        for _ in 0..256 {
++            let ttype_index = read_sleb(env, &mut record);
++            if ttype_index > 0 && class_info != 0 {
++                let mut entry = class_info - ttype_index as u32 * encoded_size(ttype_encoding);
++                let type_info = read_encoded(env, &mut entry, ttype_encoding);
++                if type_matches(env, type_info, exception, objc_personality) {
++                    return FrameAction::Catch { landing, selector: ttype_index };
++                }
++            } else if ttype_index == 0 {
++                saw_cleanup = true;
++            }
++            let next_pos = record;
++            let next = read_sleb(env, &mut record);
++            if next == 0 {
++                break;
++            }
++            record = (next_pos as i64 + next as i64) as u32;
++        }
++        return if saw_cleanup {
++            FrameAction::Cleanup { landing }
++        } else {
++            FrameAction::None
++        };
++    }
++    FrameAction::None
++}
++
++/// `type_info` NULL is `catch (...)`; an Objective-C type info is
++/// `{vtable, name, class}` with a nil class for `@catch (id)`.
++fn type_matches(env: &mut Environment, type_info: u32, exception: id, objc: bool) -> bool {
++    if type_info == 0 {
++        return true;
++    }
++    if !objc {
++        return false; // a C++ type: Objective-C exceptions never match it
++    }
++    let class = rd_id(env, type_info + 8);
++    if class == nil || exception == nil {
++        return class == nil;
++    }
++    msg![env; exception isKindOfClass:class]
++}
++
++pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(_Unwind_SjLj_Register(_)),
++    export_c_func!(_Unwind_SjLj_Unregister(_)),
++    export_c_func!(_Unwind_SjLj_Resume(_)),
++    export_c_func!(__objc_personality_v0(_, _, _, _, _, _)),
++    export_c_func!(objc_exception_throw(_)),
++    export_c_func!(objc_exception_rethrow()),
++    export_c_func!(objc_begin_catch(_)),
++    export_c_func!(objc_end_catch()),
++];
++
++struct ExceptionHostObject {
++    name: id,
++    reason: id,
++    user_info: id,
++}
++impl HostObject for ExceptionHostObject {}
++
++pub const CLASSES: ClassExports = objc_classes! {
++
++(env, this, _cmd);
++
++@implementation NSException: NSObject
++
+++ (id)allocWithZone:(NSZonePtr)_zone {
++    let host_object = Box::new(ExceptionHostObject { name: nil, reason: nil, user_info: nil });
++    env.objc.alloc_object(this, host_object, &mut env.mem)
++}
++
+++ (id)exceptionWithName:(id)name reason:(id)reason userInfo:(id)user_info {
++    let new: id = msg![env; this alloc];
++    let new: id = msg![env; new initWithName:name reason:reason userInfo:user_info];
++    autorelease(env, new)
++}
++
+++ (())raise:(id)name format:(id)format, ...args {
++    let reason = ns_string::with_format(env, format, args.start());
++    let reason = ns_string::from_rust_string(env, reason);
++    let reason = autorelease(env, reason);
++    let exception: id = msg![env; this exceptionWithName:name reason:reason userInfo:nil];
++    () = msg![env; exception raise];
++}
++
++- (id)initWithName:(id)name reason:(id)reason userInfo:(id)user_info {
++    retain(env, name);
++    retain(env, reason);
++    retain(env, user_info);
++    let host_object = env.objc.borrow_mut::<ExceptionHostObject>(this);
++    host_object.name = name;
++    host_object.reason = reason;
++    host_object.user_info = user_info;
++    this
++}
++
++- (())dealloc {
++    let &ExceptionHostObject { name, reason, user_info } = env.objc.borrow(this);
++    release(env, name);
++    release(env, reason);
++    release(env, user_info);
++    env.objc.dealloc_object(this, &mut env.mem)
++}
++
++- (id)name {
++    env.objc.borrow::<ExceptionHostObject>(this).name
++}
++- (id)reason {
++    env.objc.borrow::<ExceptionHostObject>(this).reason
++}
++- (id)userInfo {
++    env.objc.borrow::<ExceptionHostObject>(this).user_info
++}
++- (id)description {
++    env.objc.borrow::<ExceptionHostObject>(this).reason
++}
++- (id)callStackSymbols {
++    msg_class![env; NSArray array]
++}
++
++- (())raise {
++    objc_exception_throw(env, this);
++}
++
++@end
++
++};
++
++#[allow(dead_code)]
++fn _uses(_: DotDotDot) {}
 diff --git a/src/objc/selectors.rs b/src/objc/selectors.rs
-index 204754ae..3723381e 100644
+index 204754a..3723381 100644
 --- a/src/objc/selectors.rs
 +++ b/src/objc/selectors.rs
 @@ -67,6 +67,10 @@ impl SEL {
@@ -4033,7 +6072,7 @@ index 204754ae..3723381e 100644
  
  unsafe impl SafeRead for SEL {}
 diff --git a/src/options.rs b/src/options.rs
-index 7f13c7f7..e9fc3295 100644
+index 7f13c7f..e9fc329 100644
 --- a/src/options.rs
 +++ b/src/options.rs
 @@ -62,6 +62,8 @@ pub struct Options {
@@ -4064,7 +6103,7 @@ index 7f13c7f7..e9fc3295 100644
                  "Invalid value for --zero-stack-after-guest-to-host-call=".to_string()
 diff --git a/src/portbridge_haptics.rs b/src/portbridge_haptics.rs
 new file mode 100644
-index 00000000..fa24d07a
+index 0000000..fa24d07
 --- /dev/null
 +++ b/src/portbridge_haptics.rs
 @@ -0,0 +1,155 @@
@@ -4224,7 +6263,7 @@ index 00000000..fa24d07a
 +    Some(env.mem.read(ptr))
 +}
 diff --git a/src/version/lib.rs b/src/version/lib.rs
-index ff5a09d7..73fa2759 100644
+index ff5a09d..73fa275 100644
 --- a/src/version/lib.rs
 +++ b/src/version/lib.rs
 @@ -13,6 +13,10 @@ pub const GITHUB_REF_NAME: Option<&str> = option_env!("GITHUB_REF_NAME");
@@ -4239,7 +6278,7 @@ index ff5a09d7..73fa2759 100644
          return "";
      }
 diff --git a/src/window.rs b/src/window.rs
-index d4eae998..be120db3 100644
+index d4eae99..be120db 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -1266,6 +1266,17 @@ impl Window {

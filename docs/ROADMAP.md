@@ -273,6 +273,26 @@ em 0,1 ms, então o jogo andava na velocidade da apresentação (60 quadros/s, m
 dobro). Correção: o primeiro disparo segue o `fireDate`. Medido no servidor: 24–25
 quadros/s, o ritmo original.
 
+### Estudo de caso: 10 IPAs de uma vez (ZENONIA 1/2/4/5, Flying Hamster, SF IV, SF×T, GTA CW, Guitar Hero, Taiko)
+
+Laboratório no servidor com o patch atual. Para achar onde um jogo trava sem log, o touchHLE
+ganhou um amostrador: `PORTBRIDGE_PC_SAMPLE=1` registra a cada 2 s o PC/LR/SP da thread atual e o
+estado de todas as threads (o servidor GDB do touchHLE derruba a conexão ao interromper).
+
+| Jogo | Antes | Causa | Correção no patch | Depois |
+|---|---|---|---|---|
+| todos | constantes `kSec*`, `kCFStream*`, `NSGregorianCalendar`, `__mb_cur_max`… liam o endereço 0 | símbolos de dados sem exportação ficavam NULL | modo tolerante: NSString única com o nome (constantes de texto), valores reais (`CATransform3DIdentity`, `CGAffineTransformIdentity`, `in6addr_loopback`, versões) ou bloco zerado | sem acessos ao endereço 0 |
+| ZENONIA 1/2 | presos (logo / "Loading"), laço infinito | `-[AbstractSocket flushData:]`/`readData:` fazem `restante -= send()/recv()` e só saem do laço por **exceção** (`+[NSException raise:format:]`), que era ignorada | **exceções Objective-C** (SjLj do ARM32: `_Unwind_SjLj_Register`, `objc_exception_throw`, leitura do LSDA, `objc_begin_catch`, `@finally`/cleanups, inclusive atravessando chamadas host→guest) + classe `NSException`; sockets sem conexão viram "servidor offline" (send aceita, recv = 0) | ZENONIA 1 no menu principal, ZENONIA 2 na tela de título |
+| ZENONIA 4 | tela preta → "Loading" eterno → falha no driver GL | `setRootViewController:` não existia; `CGxGlyphInfo::Update` procura glifo com `CTFontGetGlyphsForCharacters` até achar (glifo coreano U+AD04); VAOs (`glBindVertexArrayOES`) eram no-op e o jogo desenhava com ponteiros de outro objeto; `CGColorGetComponents` ausente | `UIWindow rootViewController`; **Core Text mínimo** (`CTFont*` sobre as fontes embutidas, `CGFontCreateWithFontName`); **emulação de `GL_OES_vertex_array_object`**; `CGColorGetComponents/GetAlpha` | menu principal com o diálogo de boas-vindas |
+| ZENONIA 5 | Info.plist não lido no laboratório | `iTunesMetadata.plist` com NUL depois de `</plist>` | `load_plist` tolerante (metadados são opcionais) | diálogo "Network connection failed" (jogo online; servidores da GAMEVIL desligados) |
+| Guitar Hero | fechava em 0,4 s | `LC_UNIXTHREAD` com `__sp` e segmento `__UNIXSTACK` (toolchain do iPhone OS 2/3) | aceita o estado inicial e não mapeia a pilha antiga; `UINavigationBar/Item`, `UIBarButtonItem` mínimos para o nib | abre (tela vazia: próximo passo) |
+| Flying Hamster | carregando | — (beneficiado pelas correções gerais) | — | **jogável** (menu → fase) |
+| SF IV | título de cabeça para baixo | constantes antes NULL (ver primeira linha) | — | título na orientação certa; "NAME ENTRY" pede teclado |
+| GTA CW, SF×T | tela vazia | ainda em análise (GTA: thread 3 ocupada, ponteiros não inicializados; SF×T: acessos inválidos) | `sysctl hw.machine_arch/byteorder/…`, `bcopy`, `object_getClassName`, `sel_getUid`, `sched_*`, `pthread_attr_getschedparam` | — |
+| Taiko Pop Tap | — | arm64 + Unity + FairPlay | — | recusado com o motivo |
+
+Também: `NSError **` preenchido com `NSCocoaErrorDomain` em vez de abortar (`NSString`/`NSFileManager`).
+
 ### 64 bits: o que falta de verdade
 
 - IPAs **universais** (armv7 + arm64, comuns de 2013 a 2017) já entram: o conversor e o
