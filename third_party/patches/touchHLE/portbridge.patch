@@ -285,7 +285,7 @@ index 71b8d00..7142b1b 100644
 +    }
 +}
 diff --git a/src/environment.rs b/src/environment.rs
-index 131c45d..7b633f7 100644
+index 131c45d..d43e3a8 100644
 --- a/src/environment.rs
 +++ b/src/environment.rs
 @@ -497,6 +497,26 @@ impl Environment {
@@ -399,7 +399,7 @@ index 131c45d..7b633f7 100644
                              if let Some(len) = self.options.zero_stack_after_guest_to_host_call {
                                  log_once!("Applying zeroing of stack after guest to host call.");
                                  let start = self.cpu.regs()[cpu::Cpu::SP] - len;
-@@ -1637,6 +1725,42 @@ impl Environment {
+@@ -1637,6 +1725,57 @@ impl Environment {
          }
      }
  
@@ -425,24 +425,39 @@ index 131c45d..7b633f7 100644
 +            .threads
 +            .iter()
 +            .enumerate()
-+            .map(|(i, t)| format!("{}:{:?}", i, t.blocked_by))
++            .map(|(i, t)| match t.blocked_by {
++                ThreadBlock::Mutex(id) => format!(
++                    "{}:Mutex({}, owner {:?})",
++                    i,
++                    id,
++                    self.mutex_state.mutex_owner(id)
++                ),
++                ref other => format!("{}:{:?}", i, other),
++            })
++            .collect();
++        let stack: Vec<String> = self
++            .stack_for_longjmp(regs[14], regs[crate::abi::FRAME_POINTER])
++            .iter()
++            .take(12)
++            .map(|lr| format!("{lr:#x}"))
 +            .collect();
 +        log!(
-+            "PortBridge sample: thread {} pc {:#x} lr {:#x} sp {:#x} r0 {:#x} r1 {:#x} | {}",
++            "PortBridge sample: thread {} pc {:#x} lr {:#x} sp {:#x} r0 {:#x} r1 {:#x} | {} | stack {}",
 +            self.current_thread,
 +            self.cpu.pc_with_thumb_bit().addr_with_thumb_bit(),
 +            regs[14],
 +            regs[13],
 +            regs[0],
 +            regs[1],
-+            threads.join(" ")
++            threads.join(" "),
++            stack.join(" ")
 +        );
 +    }
 +
      fn run_inner(&mut self) {
          let initial_thread = self.current_thread;
          assert!(self.threads[initial_thread].is_running());
-@@ -1650,6 +1774,7 @@ impl Environment {
+@@ -1650,6 +1789,7 @@ impl Environment {
                  let state = self
                      .cpu
                      .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
@@ -450,6 +465,41 @@ index 131c45d..7b633f7 100644
  
                  match self.handle_cpu_state(state) {
                      ThreadNextAction::Continue => {
+@@ -1855,6 +1995,16 @@ impl Environment {
+             if let Some(next_awakening) = next_awakening {
+                 let duration = next_awakening.duration_since(Instant::now());
+                 log_dbg!("All threads blocked/asleep, sleeping for {:?}.", duration);
++                self.portbridge_sample();
++                if duration > Duration::from_secs(1) && std::env::var_os("PORTBRIDGE_PC_SAMPLE").is_some() {
++                    let threads: Vec<String> = self
++                        .threads
++                        .iter()
++                        .enumerate()
++                        .map(|(i, t)| format!("{}:{:?}", i, t.blocked_by))
++                        .collect();
++                    log!("PortBridge: all threads blocked, sleeping {:?} | {}", duration, threads.join(" "));
++                }
+                 std::thread::sleep(duration);
+                 // Try again, there should be some thread awake now (or
+                 // there will be soon, since timing is approximate).
+diff --git a/src/environment/mutex.rs b/src/environment/mutex.rs
+index 426d78f..39bdd9f 100644
+--- a/src/environment/mutex.rs
++++ b/src/environment/mutex.rs
+@@ -109,6 +109,13 @@ impl MutexState {
+             .is_some_and(|mutex| mutex.type_ == MutexType::PTHREAD_MUTEX_RECURSIVE)
+     }
+ 
++    /// PortBridge diagnostics: the thread holding a mutex and its lock count.
++    pub fn mutex_owner(&self, mutex_id: MutexId) -> Option<(ThreadId, u32)> {
++        self.mutexes
++            .get(&mutex_id)
++            .and_then(|mutex| mutex.locked.map(|(thread, count)| (thread, count.get())))
++    }
++
+     pub fn mutex_is_locked_by(&self, mutex_id: MutexId, thread: ThreadId) -> bool {
+         self.mutexes.get(&mutex_id).is_some_and(|mutex| {
+             if let Some((lock_thread, _)) = mutex.locked {
 diff --git a/src/frameworks.rs b/src/frameworks.rs
 index 30c70c0..a295725 100644
 --- a/src/frameworks.rs
@@ -829,18 +879,21 @@ index 8470613..bb38a04 100644
          .into_iter()
          .map(|window| {
 diff --git a/src/frameworks/core_foundation.rs b/src/frameworks/core_foundation.rs
-index 205be44..2a0f17b 100644
+index 205be44..126d06d 100644
 --- a/src/frameworks/core_foundation.rs
 +++ b/src/frameworks/core_foundation.rs
-@@ -24,6 +24,7 @@ pub mod cf_dictionary;
+@@ -22,8 +22,10 @@ pub mod cf_bundle;
+ pub mod cf_data;
+ pub mod cf_dictionary;
  pub mod cf_locale;
++pub mod cf_notification_center;
  pub mod cf_number;
  pub mod cf_preferences;
 +pub mod cf_read_stream;
  pub mod cf_run_loop;
  pub mod cf_run_loop_timer;
  pub mod cf_socket;
-@@ -38,6 +39,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+@@ -38,6 +40,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
      aliases: &[],
      class_exports: &[
          cf_run_loop_timer::CLASSES, // Special internal classes.
@@ -848,7 +901,7 @@ index 205be44..2a0f17b 100644
          cf_uuid::CLASSES,
      ],
      constant_exports: &[
-@@ -49,6 +51,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+@@ -49,6 +52,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
          cf_number::CONSTANTS,
          cf_preferences::CONSTANTS,
          cf_run_loop::CONSTANTS,
@@ -856,7 +909,12 @@ index 205be44..2a0f17b 100644
      ],
      function_exports: &[
          FUNCTIONS,
-@@ -62,6 +65,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+@@ -58,10 +62,12 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
+         cf_socket::FUNCTIONS,
+         cf_data::FUNCTIONS,
+         cf_locale::FUNCTIONS,
++        cf_notification_center::FUNCTIONS,
+         cf_number::FUNCTIONS,
          cf_preferences::FUNCTIONS,
          cf_run_loop::FUNCTIONS,
          cf_run_loop_timer::FUNCTIONS,
@@ -879,6 +937,153 @@ index 2925350..ac581f6 100644
  }
  
  pub fn CFBundleCopyBundleLocalizations(env: &mut Environment, bundle: CFBundleRef) -> CFArrayRef {
+diff --git a/src/frameworks/core_foundation/cf_dictionary.rs b/src/frameworks/core_foundation/cf_dictionary.rs
+index 6276859..5937312 100644
+--- a/src/frameworks/core_foundation/cf_dictionary.rs
++++ b/src/frameworks/core_foundation/cf_dictionary.rs
+@@ -35,7 +35,8 @@ fn CFDictionaryCreateMutable(
+     value_callbacks: ConstPtr<CFDictionaryValueCallBacks>,
+ ) -> CFMutableDictionaryRef {
+     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
+-    assert_eq!(capacity, 0); // TODO: fixed capacity support
++    // PortBridge: a fixed capacity is only an upper bound hint; ignore it.
++    let _ = capacity;
+ 
+     let new = msg_class![env; _touchHLE_NSMutableDictionary_non_retaining alloc];
+     msg![env; new initWithKeyCallbacks:key_callbacks andValueCallbacks:value_callbacks]
+diff --git a/src/frameworks/core_foundation/cf_notification_center.rs b/src/frameworks/core_foundation/cf_notification_center.rs
+new file mode 100644
+index 0000000..fe5fd60
+--- /dev/null
++++ b/src/frameworks/core_foundation/cf_notification_center.rs
+@@ -0,0 +1,127 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++//! PortBridge: `CFNotificationCenter` (local and Darwin centers).
++//!
++//! Observers are kept with their C callback and get every matching
++//! notification posted through `CFNotificationCenterPostNotification`
++//! (Guitar Hero's engine posts and observes its own notifications this way).
++
++use super::cf_dictionary::CFDictionaryRef;
++use super::cf_string::CFStringRef;
++use crate::abi::{CallFromHost, GuestFunction};
++use crate::dyld::{export_c_func, FunctionExports};
++use crate::frameworks::foundation::ns_string;
++use crate::mem::{ConstVoidPtr, Ptr};
++use crate::objc::{id, msg_class, nil};
++use crate::Environment;
++use std::sync::{LazyLock, Mutex};
++
++type CFNotificationCenterRef = id;
++
++#[derive(Clone)]
++struct Observer {
++    observer: u32,
++    callback: u32,
++    name: Option<String>,
++    object: u32,
++}
++
++static OBSERVERS: LazyLock<Mutex<Vec<Observer>>> = LazyLock::new(Default::default);
++
++fn CFNotificationCenterGetLocalCenter(env: &mut Environment) -> CFNotificationCenterRef {
++    msg_class![env; NSNotificationCenter defaultCenter]
++}
++
++fn CFNotificationCenterGetDarwinNotifyCenter(env: &mut Environment) -> CFNotificationCenterRef {
++    msg_class![env; NSNotificationCenter defaultCenter]
++}
++
++fn name_of(env: &mut Environment, name: CFStringRef) -> Option<String> {
++    if name == nil {
++        None
++    } else {
++        Some(ns_string::to_rust_string(env, name).to_string())
++    }
++}
++
++fn CFNotificationCenterAddObserver(
++    env: &mut Environment,
++    _center: CFNotificationCenterRef,
++    observer: ConstVoidPtr,
++    callback: ConstVoidPtr,
++    name: CFStringRef,
++    object: ConstVoidPtr,
++    _suspension_behavior: i32,
++) {
++    let name = name_of(env, name);
++    OBSERVERS.lock().unwrap().push(Observer {
++        observer: observer.to_bits(),
++        callback: callback.to_bits(),
++        name,
++        object: object.to_bits(),
++    });
++}
++
++fn CFNotificationCenterRemoveObserver(
++    env: &mut Environment,
++    _center: CFNotificationCenterRef,
++    observer: ConstVoidPtr,
++    name: CFStringRef,
++    object: ConstVoidPtr,
++) {
++    let name = name_of(env, name);
++    OBSERVERS.lock().unwrap().retain(|o| {
++        !(o.observer == observer.to_bits()
++            && (name.is_none() || o.name == name)
++            && (object.is_null() || o.object == object.to_bits()))
++    });
++}
++
++fn CFNotificationCenterRemoveEveryObserver(
++    _env: &mut Environment,
++    _center: CFNotificationCenterRef,
++    observer: ConstVoidPtr,
++) {
++    OBSERVERS
++        .lock()
++        .unwrap()
++        .retain(|o| o.observer != observer.to_bits());
++}
++
++fn CFNotificationCenterPostNotification(
++    env: &mut Environment,
++    center: CFNotificationCenterRef,
++    name: CFStringRef,
++    object: ConstVoidPtr,
++    user_info: CFDictionaryRef,
++    _deliver_immediately: bool,
++) {
++    let posted = name_of(env, name);
++    let targets: Vec<Observer> = OBSERVERS
++        .lock()
++        .unwrap()
++        .iter()
++        .filter(|o| {
++            (o.name.is_none() || o.name == posted)
++                && (o.object == 0 || o.object == object.to_bits())
++        })
++        .cloned()
++        .collect();
++    for o in targets {
++        let callback = GuestFunction::from_addr_with_thumb_bit(o.callback);
++        let observer: ConstVoidPtr = Ptr::from_bits(o.observer);
++        let () = callback.call_from_host(env, (center, observer, name, object, user_info));
++    }
++}
++
++pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(CFNotificationCenterGetLocalCenter()),
++    export_c_func!(CFNotificationCenterGetDarwinNotifyCenter()),
++    export_c_func!(CFNotificationCenterAddObserver(_, _, _, _, _, _)),
++    export_c_func!(CFNotificationCenterRemoveObserver(_, _, _, _)),
++    export_c_func!(CFNotificationCenterRemoveEveryObserver(_, _)),
++    export_c_func!(CFNotificationCenterPostNotification(_, _, _, _, _)),
++];
 diff --git a/src/frameworks/core_foundation/cf_read_stream.rs b/src/frameworks/core_foundation/cf_read_stream.rs
 new file mode 100644
 index 0000000..170c3e8
@@ -3796,10 +4001,27 @@ index 1998df4..8c8b301 100644
  - (id)screen {
      msg_class![env; UIScreen mainScreen]
 diff --git a/src/frameworks/uikit/ui_view_controller.rs b/src/frameworks/uikit/ui_view_controller.rs
-index d0a73bc..a549148 100644
+index d0a73bc..8047a30 100644
 --- a/src/frameworks/uikit/ui_view_controller.rs
 +++ b/src/frameworks/uikit/ui_view_controller.rs
-@@ -150,9 +150,12 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -73,6 +73,16 @@ pub const CLASSES: ClassExports = objc_classes! {
+ 
+     () = msg![env; this setView:view];
+ 
++    // PortBridge: a controller archived in a nib can name the nib holding its
++    // view ("UINibName"); Guitar Hero's StartUpViewController uses
++    // StartUpScreens.nib, not a nib named after the class.
++    let key_ns_string = get_static_str(env, "UINibName");
++    let nib_name: id = msg![env; coder decodeObjectForKey:key_ns_string];
++    if nib_name != nil && env.objc.borrow::<UIViewControllerHostObject>(this).nib_name == nil {
++        retain(env, nib_name);
++        env.objc.borrow_mut::<UIViewControllerHostObject>(this).nib_name = nib_name;
++    }
++
+     this
+ }
+ 
+@@ -150,9 +160,12 @@ pub const CLASSES: ClassExports = objc_classes! {
      let view = env.objc.borrow_mut::<UIViewControllerHostObject>(this).view;
      if view == nil {
          () = msg![env; this loadView];
@@ -3814,7 +4036,7 @@ index d0a73bc..a549148 100644
      } else {
          view
      }
-@@ -191,6 +194,19 @@ pub const CLASSES: ClassExports = objc_classes! {
+@@ -191,6 +204,19 @@ pub const CLASSES: ClassExports = objc_classes! {
      todo_objc_setter!(this, style);
  }
  
@@ -3834,6 +4056,51 @@ index d0a73bc..a549148 100644
  - (())dismissModalViewControllerAnimated:(bool)animated {
      log!("TODO: [(UIViewController*){:?} dismissModalViewControllerAnimated:{}]", this, animated); // TODO
  }
+diff --git a/src/frameworks/uikit/ui_view_controller/ui_navigation_controller.rs b/src/frameworks/uikit/ui_view_controller/ui_navigation_controller.rs
+index fba30aa..17353ee 100644
+--- a/src/frameworks/uikit/ui_view_controller/ui_navigation_controller.rs
++++ b/src/frameworks/uikit/ui_view_controller/ui_navigation_controller.rs
+@@ -5,10 +5,10 @@
+  */
+ //! `UINavigationController`.
+ 
+-use crate::frameworks::foundation::{ns_array, NSUInteger};
++use crate::frameworks::foundation::{ns_array, ns_string, NSUInteger};
+ use crate::objc::{
+-    autorelease, id, impl_HostObject_with_superclass, msg, nil, objc_classes, release, retain,
+-    ClassExports, NSZonePtr, SEL,
++    autorelease, id, impl_HostObject_with_superclass, msg, msg_super, nil, objc_classes, release,
++    retain, ClassExports, NSZonePtr, SEL,
+ };
+ 
+ // TODO: navigation bar and toolbar
+@@ -36,6 +36,26 @@ pub const CLASSES: ClassExports = objc_classes! {
+     env.objc.alloc_object(this, host_object, &mut env.mem)
+ }
+ 
++// PortBridge: a navigation controller loaded from a nib (MainWindow.nib in
++// Guitar Hero) gets its stack from the "UIViewControllers" key. Without this
++// the stack stayed empty and the window showed a blank view.
++- (id)initWithCoder:(id)coder {
++    let this: id = msg_super![env; this initWithCoder:coder];
++    if this == nil {
++        return nil;
++    }
++    let key = ns_string::get_static_str(env, "UIViewControllers");
++    let controllers: id = msg![env; coder decodeObjectForKey:key];
++    if controllers != nil {
++        let count: NSUInteger = msg![env; controllers count];
++        log!("PortBridge: UINavigationController {:?} from nib with {} view controller(s)", this, count);
++        if count > 0 {
++            () = msg![env; this setViewControllers:controllers animated:false];
++        }
++    }
++    this
++}
++
+ - (id)initWithRootViewController:(id)root_vc { // UIViewController *
+     () = msg![env; this pushViewController:root_vc animated:false];
+     this
 diff --git a/src/gles.rs b/src/gles.rs
 index b222877..c090760 100644
 --- a/src/gles.rs
@@ -4116,6 +4383,49 @@ index 616ba63..70d4f70 100644
              ETIMEDOUT => "Operation timed out",
              EOVERFLOW => "Value too large to be stored in data type",
              _ => unimplemented!("strerror({})", err_num),
+diff --git a/src/libc/mach/semaphore.rs b/src/libc/mach/semaphore.rs
+index 0350353..5978f0b 100644
+--- a/src/libc/mach/semaphore.rs
++++ b/src/libc/mach/semaphore.rs
+@@ -64,6 +64,31 @@ fn semaphore_wait(env: &mut Environment, semaphore: semaphore_t) -> kern_return_
+     result
+ }
+ 
++/// PortBridge: `semaphore_timedwait(sem, mach_timespec_t)` (the struct is
++/// passed by value: seconds, nanoseconds). Polls the semaphore, sleeping in
++/// short slices so other threads run, until it is signalled or time runs out.
++fn semaphore_timedwait(
++    env: &mut Environment,
++    semaphore: semaphore_t,
++    tv_sec: u32,
++    tv_nsec: i32,
++) -> kern_return_t {
++    const KERN_OPERATION_TIMED_OUT: kern_return_t = 49;
++    let timeout = std::time::Duration::from_secs(tv_sec as u64)
++        + std::time::Duration::from_nanos(tv_nsec.max(0) as u64);
++    let deadline = std::time::Instant::now() + timeout;
++    loop {
++        if env.sem_decrement(semaphore, false) {
++            return KERN_SUCCESS;
++        }
++        let now = std::time::Instant::now();
++        if now >= deadline {
++            return KERN_OPERATION_TIMED_OUT;
++        }
++        env.sleep((deadline - now).min(std::time::Duration::from_millis(2)));
++    }
++}
++
+ fn semaphore_destroy(env: &mut Environment, task: task_t, semaphore: semaphore_t) -> kern_return_t {
+     assert_eq!(task, MACH_TASK_SELF);
+ 
+@@ -78,5 +103,6 @@ pub const FUNCTIONS: FunctionExports = &[
+     export_c_func!(semaphore_create(_, _, _, _)),
+     export_c_func!(semaphore_signal(_)),
+     export_c_func!(semaphore_wait(_)),
++    export_c_func!(semaphore_timedwait(_, _, _)),
+     export_c_func!(semaphore_destroy(_, _)),
+ ];
 diff --git a/src/libc/netdb.rs b/src/libc/netdb.rs
 index 85e004f..758f968 100644
 --- a/src/libc/netdb.rs
@@ -4179,7 +4489,7 @@ index 85e004f..758f968 100644
      log!("TODO: gethostent() => NULL");
      // TODO: set h_errno
 diff --git a/src/libc/posix_io.rs b/src/libc/posix_io.rs
-index d596b19..85a2e37 100644
+index d596b19..5ab5509 100644
 --- a/src/libc/posix_io.rs
 +++ b/src/libc/posix_io.rs
 @@ -86,6 +86,9 @@ pub const O_EXCL: OpenFlag = 0x800;
@@ -4192,6 +4502,15 @@ index d596b19..85a2e37 100644
  const F_GETLK: FileControlCommand = 7;
  const F_SETLK: FileControlCommand = 8;
  const F_RDADVISE: FileControlCommand = 44;
+@@ -216,7 +219,7 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
+             find_or_create_fd(env, host_object)
+         }
+         Err(error) => {
+-            log!("Warning: open({path:?}, {flags:#x}) failed with: {error:?}, returning -1");
++            log!("Warning: open({path:?} {path_string:?}, {flags:#x}) failed with: {error:?}, returning -1");
+             let errno = match error {
+                 FsError::AccessDenied => EACCES,
+                 FsError::AlreadyExist => EEXIST,
 @@ -747,6 +750,12 @@ fn fcntl(
      // TODO: handle errno properly
      set_errno(env, 0);
@@ -4222,6 +4541,79 @@ index d596b19..85a2e37 100644
          F_GETFD => {
              let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
              return file.flags;
+diff --git a/src/libc/pthread/cond.rs b/src/libc/pthread/cond.rs
+index 9a775af..d627d55 100644
+--- a/src/libc/pthread/cond.rs
++++ b/src/libc/pthread/cond.rs
+@@ -56,19 +56,38 @@ pub struct CondHostObject {
+     pub(crate) timed_out: HashSet<ThreadId>,
+ }
+ 
++fn pthread_condattr_init(_env: &mut Environment, _attr: MutPtr<pthread_condattr_t>) -> i32 {
++    0
++}
++fn pthread_condattr_destroy(_env: &mut Environment, _attr: MutPtr<pthread_condattr_t>) -> i32 {
++    0
++}
++fn pthread_condattr_setpshared(
++    _env: &mut Environment,
++    _attr: MutPtr<pthread_condattr_t>,
++    _pshared: i32,
++) -> i32 {
++    0
++}
++
+ pub fn pthread_cond_init(
+     env: &mut Environment,
+     cond: MutPtr<pthread_cond_t>,
+     attr: ConstPtr<pthread_condattr_t>,
+ ) -> i32 {
+-    assert!(attr.is_null());
++    // PortBridge: attributes (process-shared, clock) do not matter for a
++    // single process; Guitar Hero passes one. Asserting here left the
++    // condition uninitialized, and pthread_cond_wait() then returned EINVAL
++    // without releasing the mutex: a livelock with the signalling thread.
++    let _ = attr;
+     let opaque = pthread_cond_t {
+         magic: MAGIC_COND,
+         _unused: [0; 6],
+     };
+     env.mem.write(cond, opaque);
+ 
+-    assert!(!State::get(env).condition_variables.contains_key(&cond));
++    // Re-initializing an existing condition (allowed in practice) resets it.
++    State::get_mut(env).condition_variables.remove(&cond);
+     State::get_mut(env).condition_variables.insert(
+         cond,
+         CondHostObject {
+@@ -92,7 +111,16 @@ fn check_or_register_cond(env: &mut Environment, cond: MutPtr<pthread_cond_t>) -
+         );
+         pthread_cond_init(env, cond, Ptr::null());
+         Ok(())
+-    } else if magic == MAGIC_COND {
++    } else if magic == MAGIC_COND
++        && State::get(env).condition_variables.contains_key(&cond)
++    {
++        Ok(())
++    } else if crate::objc::is_lenient() {
++        // PortBridge (lenient): a condition whose initialization failed or
++        // that was zero-filled instead of PTHREAD_COND_INITIALIZER: register
++        // it on first use rather than failing every wait.
++        log_once!("PortBridge: registering an uninitialized pthread_cond_t on first use");
++        pthread_cond_init(env, cond, Ptr::null());
+         Ok(())
+     } else {
+         Err(EINVAL)
+@@ -262,6 +290,9 @@ pub fn pthread_cond_destroy(env: &mut Environment, cond: MutPtr<pthread_cond_t>)
+ }
+ 
+ pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(pthread_condattr_init(_)),
++    export_c_func!(pthread_condattr_destroy(_)),
++    export_c_func!(pthread_condattr_setpshared(_, _)),
+     export_c_func!(pthread_cond_init(_, _)),
+     export_c_func!(pthread_cond_wait(_, _)),
+     export_c_func!(pthread_cond_timedwait(_, _, _)),
 diff --git a/src/libc/pthread/thread.rs b/src/libc/pthread/thread.rs
 index 8ef36b4..f8e2c58 100644
 --- a/src/libc/pthread/thread.rs
@@ -4259,6 +4651,34 @@ index 8ef36b4..f8e2c58 100644
      export_c_func!(pthread_attr_destroy(_)),
      export_c_func!(pthread_create(_, _, _, _)),
      export_c_func!(pthread_equal(_, _)),
+diff --git a/src/libc/stdio/printf.rs b/src/libc/stdio/printf.rs
+index 951dfb3..355006c 100644
+--- a/src/libc/stdio/printf.rs
++++ b/src/libc/stdio/printf.rs
+@@ -1136,6 +1136,23 @@ where
+                     env.mem.cstr_at_utf8(orig_dst_ptr)
+                 );
+             }
++            // PortBridge: %n stores how many characters were consumed so far
++            // and is not counted as a converted field (Guitar Hero's config
++            // parser uses it on every line).
++            b'n' => {
++                let count = src_char_idx as i32;
++                match length_modifier {
++                    Some("h") => {
++                        let ptr: MutPtr<i16> = args.next(env);
++                        env.mem.write(ptr, count as i16);
++                    }
++                    _ => {
++                        let ptr: MutPtr<i32> = args.next(env);
++                        env.mem.write(ptr, count);
++                    }
++                }
++                continue;
++            }
+             // TODO: more specifiers
+             _ => unimplemented!("Format character '{}'", specifier as char),
+         }
 diff --git a/src/libc/string.rs b/src/libc/string.rs
 index 512c667..c8516ff 100644
 --- a/src/libc/string.rs
@@ -4610,10 +5030,10 @@ index 03a6f99..f09f02e 100644
  pub(crate) fn objc_msgSend(env: &mut Environment, receiver: id, selector: SEL) {
 diff --git a/src/objc/portbridge_compat.rs b/src/objc/portbridge_compat.rs
 new file mode 100644
-index 0000000..88142e3
+index 0000000..8bb0c47
 --- /dev/null
 +++ b/src/objc/portbridge_compat.rs
-@@ -0,0 +1,825 @@
+@@ -0,0 +1,853 @@
 +/*
 + * This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -5367,7 +5787,35 @@ index 0000000..88142e3
 +    0
 +}
 +
++/// PortBridge: `OSSpinLock` with real mutual exclusion. Guest threads are
++/// preempted, so a no-op lock (the lenient default) let two threads into the
++/// same critical section and work queues lost their wake-ups (Guitar Hero).
++fn OSSpinLockLock(env: &mut Environment, lock: MutPtr<i32>) {
++    while env.mem.read(lock) != 0 {
++        env.sleep(std::time::Duration::from_micros(200));
++    }
++    env.mem.write(lock, 1);
++}
++fn OSSpinLockTry(env: &mut Environment, lock: MutPtr<i32>) -> bool {
++    if env.mem.read(lock) != 0 {
++        return false;
++    }
++    env.mem.write(lock, 1);
++    true
++}
++fn OSSpinLockUnlock(env: &mut Environment, lock: MutPtr<i32>) {
++    env.mem.write(lock, 0);
++}
++/// PortBridge: stdio buffering mode is irrelevant here.
++fn setvbuf(_env: &mut Environment, _file: MutVoidPtr, _buf: MutVoidPtr, _mode: i32, _size: GuestUSize) -> i32 {
++    0
++}
++
 +pub const FUNCTIONS: FunctionExports = &[
++    export_c_func!(OSSpinLockLock(_)),
++    export_c_func!(OSSpinLockTry(_)),
++    export_c_func!(OSSpinLockUnlock(_)),
++    export_c_func!(setvbuf(_, _, _, _)),
 +    export_c_func!(object_getClassName(_)),
 +    export_c_func!(sel_getUid(_)),
 +    export_c_func!(CFStringCreateWithCharactersNoCopy(_, _, _, _)),
