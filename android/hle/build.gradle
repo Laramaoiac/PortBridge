@@ -91,6 +91,11 @@ tasks.register('touchHLENative') {
             workingDir touchhleDir
             environment 'ANDROID_NDK_HOME', ndk
             environment 'ANDROID_NDK', ndk
+            // O CMake (dynarmic, OpenAL) procura ANDROID_NDK_ROOT antes de ANDROID_NDK: sem
+            // fixar aqui, um NDK diferente no ambiente compila parte do C++ com outra libc++ e
+            // o APK falha no aparelho com "cannot locate symbol _ZNSt6__ndk1...".
+            environment 'ANDROID_NDK_ROOT', ndk
+            environment 'ANDROID_NDK_LATEST_HOME', ndk
             environment 'PORTBRIDGE_BUILD', '1'
             // SDL2 do touchHLE ainda chama ALooper_pollAll, removida no NDK r28
             environment 'CFLAGS_aarch64_linux_android',
